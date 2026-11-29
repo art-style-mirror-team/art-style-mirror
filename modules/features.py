@@ -28,7 +28,17 @@ NUMERIC_FEATURES = COLOR_FEATURES + LINE_FEATURES  # "palette"는 수치 비교�
 PALETTE_SIZE = 5
 PALETTE_SAMPLE_SIZE = 10_000
 FISHER_THRESHOLD = 0.10
-CV_TEMPERATURE = 0.5
+CALIBRATION_PATH = Path(__file__).resolve().parent.parent / "artifacts" / "calibration.json"
+DEFAULT_CV_TEMPERATURE = 1.0
+
+
+def _load_cv_temperature(calibration_path: Path | None = None) -> float:
+    """calibration.json? T_cv? ??, ???? ?? ??? 1.0? ????."""
+    target = CALIBRATION_PATH if calibration_path is None else calibration_path
+    if target.exists():
+        payload = json.loads(target.read_text(encoding="utf-8"))
+        return float(payload.get("T_cv", DEFAULT_CV_TEMPERATURE))
+    return DEFAULT_CV_TEMPERATURE
 
 
 def _seed(*parts: bytes | str) -> int:
@@ -384,38 +394,37 @@ def predict_cv(
     features: dict,
     gray: bool = False,
     *,
-    temperature: float = CV_TEMPERATURE,
+    temperature: float | None = None,
     fisher_threshold: float = FISHER_THRESHOLD,
     profiles: dict[str, dict[str, tuple[float, float]]] | None = None,
 ) -> dict[str, float]:
-    """OpenCV 관점 확률. {artist: prob}, 합 1.
+    """OpenCV ?? ??. {artist: prob}, ? 1.
 
-    z(a, f) = (x_f - μ) / max(σ, ε), D_a = mean_f z², p ∝ exp(-D_a / (2T)).
-    피셔 점수가 임계값 미만인 약한 특징을 제외하고, 흑백 스케치는 선 특징만 사용한다.
+    z(a, f) = (x_f - ?) / max(?, ?), D_a = mean_f [z? + 2 log max(?, ?)], p ? exp(-D_a / (2T)).
+    ?? ??? ??? ??? ?? ??? ????, ?? ???? ? ??? ????.
     """
-    if temperature <= 0.0:
-        raise ValueError("temperature는 0보다 커야 합니다.")
+    active_temp = _load_cv_temperature() if temperature is None else float(temperature)
+    if active_temp <= 0.0:
+        raise ValueError("temperature? 0?? ?? ???.")
 
     active_profiles = load_profiles() if profiles is None else profiles
     if not active_profiles:
-        raise ValueError("프로필이 비어 있습니다.")
+        raise ValueError("???? ?? ????.")
 
     used = select_features(active_profiles, gray=gray, threshold=fisher_threshold)
     names = list(active_profiles)
-    D = np.array(
-        [
-            np.mean(
-                [
-                    ((features[f] - active_profiles[a][f][0]) / max(active_profiles[a][f][1], EPS))
-                    ** 2
-                    for f in used
-                ]
-            )
-            for a in names
-        ],
-        dtype=np.float64,
-    )
-    logits = -D / (2.0 * temperature)
+    scores = []
+    for artist in names:
+        terms = []
+        for feat in used:
+            mean, std_raw = active_profiles[artist][feat]
+            std = max(float(std_raw), EPS)
+            z = (float(features[feat]) - float(mean)) / std
+            terms.append(z * z + 2.0 * float(np.log(std)))
+        scores.append(float(np.mean(terms)))
+
+    D = np.array(scores, dtype=np.float64)
+    logits = -D / (2.0 * active_temp)
     e = np.exp(logits - logits.max())
     p = e / e.sum()
     return {a: float(v) for a, v in zip(names, p)}
