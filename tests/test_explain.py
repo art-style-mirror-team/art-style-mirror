@@ -707,7 +707,30 @@ def test_josa(word, pair, expected):
 def test_contrast_sentence_uses_josa(why, expected):
     text = _text(why_top1=why)
     assert "이(가)" not in text and "(가)" not in text
-    assert f"**{GOGH}인 이유**: {expected} {GOGH} 평균에 더 가까워요." in text
+    assert f"**색·선 대조**: {expected} {MONET}보다 {GOGH} 평균에 더 가까워요." in text
+
+
+def test_contrast_is_comparison_not_reason():
+    """순위는 fuse()(사실상 CLIP)가 정하므로 색·선은 '1위인 이유'가 아니라 1·2위 대조로 쓴다."""
+    text = _text()
+    assert "인 이유" not in text and "느낌이 나는" not in text
+    assert f"**{MONET} 쪽에 더 가까운 점**: 선 밀도" in text
+    # CLIP 키워드(판정 쪽 근거)가 색·선 대조보다 먼저 나온다
+    assert text.index("**CLIP이 본 특징**") < text.index("**색·선 대조**")
+
+
+def test_gray_contrast_label_says_line_only():
+    text = _text(gray=True, why_top1=["edge_density"])
+    assert f"**선 대조**: 선 밀도가 {MONET}보다 {GOGH} 평균에 더 가까워요." in text
+    assert "색·선 대조" not in text
+
+
+def test_contrast_without_second_artist_drops_comparison_target():
+    result = _card_result()
+    result["top3"] = [(GOGH, 1.0)]
+    text, _ = explain.render_card(result)
+    assert f"**색·선 대조**: 밝기, 대비가 {GOGH} 평균에 더 가까워요." in text
+    assert "쪽에 더 가까운 점" not in text
 
 
 def test_existing_parts_kept_and_deterministic():
@@ -721,6 +744,6 @@ def test_existing_parts_kept_and_deterministic():
     assert f"3. **{PICASSO}** — 17%" in text
     assert "**닮은 화풍**: Post-Impressionism 60%, Impressionism 30%, Cubism 10%" in text
     assert f"**비슷한 명화**: {GOGH} #101 (0.83)" in text
-    assert f"**{MONET} 느낌이 나는 부분**: 선 밀도" in text
+    assert f"**{MONET} 쪽에 더 가까운 점**: 선 밀도" in text
     assert "1·2위 차이 0.21 · 엔트로피 0.62 · 관점 차이(JSD) 0.18 · 데이터셋 유사도 0.83" in text
     assert explain.DISCLAIMER in text
