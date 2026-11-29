@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from functools import lru_cache
 from pathlib import Path
 
@@ -24,8 +25,10 @@ CALIBRATION_PATH = Path(__file__).resolve().parent.parent / "artifacts" / "calib
 LINEAR_PATH = Path(__file__).resolve().parent.parent / "artifacts" / "linear.pkl"
 # calibration.json이 없을 때 쓰는 기본값 (plan.md 9.5 플랜 B: T = 1, 가중합 w = 0.8)
 DEFAULT_CALIBRATION = {"T_clip": 1.0, "T_cv": 1.0, "w": 0.8, "method": "weighted_sum"}
-LOGIT_SCALE = 20.0  # 코사인 유사도 → 점수 배율 (스텁용)
+LOGIT_SCALE = 20.0  # 코사인 유사도 → 점수 배율 (중심점 방식)
 NEAR_DUPLICATE = 0.95  # similar_works()에서 이 값 이상은 같은 작품으로 보고 제외
+# #12 검증셋 3종 비교(kNN·중심점·로지스틱 회귀)에서 고른 predict_clip() 판정 방식.
+PREDICT_METHOD = "linear"
 
 # detect_type()의 CLIP zero-shot 프롬프트. 유형별 영어 문장 앙상블(여러 변형)을
 # 임베딩해 평균한 프로토타입과 입력 임베딩의 코사인 유사도로 유형을 고른다.
@@ -145,15 +148,21 @@ def detect_type(img_emb: np.ndarray) -> str:
 
 
 def predict_clip(emb: np.ndarray) -> dict:
-    """CLIP 관점 확률. {"artists": {name: prob}, "styles": {name: prob}}, 각각 합 1, 온도 보정 적용."""
-    # TODO(#9–#12): 스텁 — #9–#12, #14 판정 방식 선정과 온도 보정 (담당 B)
+    """CLIP 관점 확률. {"artists": {name: prob}, "styles": {name: prob}}, 각각 합 1, 온도 보정 적용.
+
+    #12 검증셋 비교에서 고른 로지스틱 회귀 방식(`PREDICT_METHOD`)으로 판정한다. 저장된 선형
+    분류기(`_load_linear()`)의 `decision_function` 로짓을 온도 `T_clip`로 나눈 소프트맥스를 쓴다.
+    입력 한 장 `(512,)`를 `(1, 512)`로 감싸 `_linear_logits(E, by)`를 부르고 첫 행에 `_softmax`를
+    적용한다. 이름은 `model.classes_` 값 그대로(화풍은 `Post_Impressionism`처럼 원래 값)다.
+    `T_clip`은 `load_calibration()`에서 가져오며, `calibration.json`이 없으면 기본값 1.0이다(#14).
+    """
     T = load_calibration()["T_clip"]
-    emb = np.asarray(emb, dtype=np.float32)
+    E = np.asarray(emb, dtype=np.float32).reshape(1, -1)  # 한 장 (512,) → (1, 512)
     result = {}
-    for key, col in (("artists", "artist"), ("styles", "style")):
-        names, cents = _centroids()[col]
-        probs = _softmax(LOGIT_SCALE * (cents @ emb), T)
-        result[key] = {n: float(p) for n, p in zip(names, probs)}
+    for key, by in (("artists", "artist"), ("styles", "style")):
+        names, z = _linear_logits(E, by)
+        probs = _softmax(z[0], T)
+        result[key] = {str(name): float(prob) for name, prob in zip(names, probs)}
     return result
 
 
@@ -358,7 +367,17 @@ def _load_linear(path: Path = LINEAR_PATH) -> dict:
             '`_fit_linear("artist")`·`_fit_linear("style")`로 학습한 뒤 '
             "`_save_linear({'artist': ..., 'style': ...})`로 저장하세요 (#11)."
         )
-    return joblib.load(path)
+    payload = joblib.load(path)
+    # 저장 당시와 현재 scikit-learn 버전이 다르면 경고만 남기고 로드는 계속한다(#12). 버전이
+    # 다르면 pickle 호환성·재현성이 깨질 수 있으니 재학습을 권한다. @lru_cache라 경로당 한 번 뜬다.
+    saved = payload.get("sklearn_version")
+    if saved != sklearn.__version__:
+        warnings.warn(
+            f"선형 분류기가 scikit-learn {saved}로 저장됐는데 현재는 {sklearn.__version__}입니다. "
+            "결과가 달라질 수 있으니 현재 버전으로 다시 학습하세요 (#11·#12).",
+            stacklevel=2,
+        )
+    return payload
 
 
 def _linear_logits(
