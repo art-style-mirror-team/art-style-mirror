@@ -40,6 +40,14 @@
     "request": "4019319f"
   },
   {
+    "uuid": "01a21d9c-68e1-7aba-9fdf-ce9c4f196928",
+    "slug": "centroid-classify",
+    "dirName": "261127-centroid-classify",
+    "scope": "express",
+    "status": "complete",
+    "request": "556d8b5c"
+  },
+  {
     "uuid": "01a21dee-1093-7c83-b56e-689db031cdf1",
     "slug": "linear-logreg",
     "dirName": "261127-linear-logreg",
