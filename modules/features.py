@@ -27,6 +27,8 @@ LINE_FEATURES = ["edge_density", "direction", "straight_ratio", "roughness", "st
 NUMERIC_FEATURES = COLOR_FEATURES + LINE_FEATURES  # "palette"는 수치 비교에서 뺀다
 PALETTE_SIZE = 5
 PALETTE_SAMPLE_SIZE = 10_000
+FISHER_THRESHOLD = 0.10
+CV_TEMPERATURE = 0.5
 
 
 def _seed(*parts: bytes | str) -> int:
@@ -343,27 +345,77 @@ def load_profiles(path: str | Path | None = None) -> dict:
     return {a: dict(p) for a, p in loaded.items()}
 
 
-def predict_cv(features: dict, gray: bool = False) -> dict:
+def compute_fisher_scores(
+    profiles: dict[str, dict[str, tuple[float, float]]],
+    feature_names: list[str] | tuple[str, ...] = NUMERIC_FEATURES,
+) -> dict[str, float]:
+    """작가 간 분산 / 작가 내 평균 분산으로 각 특징의 피셔 판별 점수를 계산한다."""
+    if len(profiles) < 2:
+        return {f: 0.0 for f in feature_names}
+
+    artists = list(profiles)
+    scores: dict[str, float] = {}
+    for f in feature_names:
+        means = np.array([profiles[a][f][0] for a in artists], dtype=np.float64)
+        stds = np.array([profiles[a][f][1] for a in artists], dtype=np.float64)
+        between_var = float(np.var(means))
+        within_var = float(np.mean(stds**2))
+        scores[f] = between_var / max(within_var, 1e-8)
+    return scores
+
+
+def select_features(
+    profiles: dict[str, dict[str, tuple[float, float]]],
+    *,
+    gray: bool = False,
+    threshold: float = FISHER_THRESHOLD,
+) -> list[str]:
+    """피셔 점수가 임계값 이상인 특징만 선택한다. 모두 탈락하면 기본 후보를 유지한다."""
+    candidates = list(LINE_FEATURES if gray else NUMERIC_FEATURES)
+    if threshold <= 0.0 or len(profiles) < 2:
+        return candidates
+
+    scores = compute_fisher_scores(profiles, candidates)
+    selected = [f for f in candidates if scores[f] >= threshold]
+    return selected or candidates
+
+
+def predict_cv(
+    features: dict,
+    gray: bool = False,
+    *,
+    temperature: float = CV_TEMPERATURE,
+    fisher_threshold: float = FISHER_THRESHOLD,
+    profiles: dict[str, dict[str, tuple[float, float]]] | None = None,
+) -> dict[str, float]:
     """OpenCV 관점 확률. {artist: prob}, 합 1.
-    z(a,f) = (x_f − μ) / max(σ, ε), D_a = mean_f z², p ∝ exp(−D_a / 2T). 스케치는 선 특징만 쓴다.
-    (스텁: T = 1, 피셔 점수 거르기는 #20)"""
-    # TODO(#20): 스텁 — #20 피셔 점수로 약한 특징 제외, #14 온도 T 적용 (담당 C)
-    T = 1.0
-    used = LINE_FEATURES if gray else NUMERIC_FEATURES
-    profiles = load_profiles()
-    names = list(profiles)
+
+    z(a, f) = (x_f - μ) / max(σ, ε), D_a = mean_f z², p ∝ exp(-D_a / (2T)).
+    피셔 점수가 임계값 미만인 약한 특징을 제외하고, 흑백 스케치는 선 특징만 사용한다.
+    """
+    if temperature <= 0.0:
+        raise ValueError("temperature는 0보다 커야 합니다.")
+
+    active_profiles = load_profiles() if profiles is None else profiles
+    if not active_profiles:
+        raise ValueError("프로필이 비어 있습니다.")
+
+    used = select_features(active_profiles, gray=gray, threshold=fisher_threshold)
+    names = list(active_profiles)
     D = np.array(
         [
             np.mean(
                 [
-                    ((features[f] - profiles[a][f][0]) / max(profiles[a][f][1], EPS)) ** 2
+                    ((features[f] - active_profiles[a][f][0]) / max(active_profiles[a][f][1], EPS))
+                    ** 2
                     for f in used
                 ]
             )
             for a in names
-        ]
+        ],
+        dtype=np.float64,
     )
-    logits = -D / (2 * T)
+    logits = -D / (2.0 * temperature)
     e = np.exp(logits - logits.max())
     p = e / e.sum()
     return {a: float(v) for a, v in zip(names, p)}
