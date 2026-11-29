@@ -6,13 +6,19 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 from functools import lru_cache
+from pathlib import Path
 
 import cv2
 import numpy as np
 from sklearn.cluster import MiniBatchKMeans
 
 from modules.data import ARTISTS
+
+log = logging.getLogger(__name__)
+PROFILES_PATH = Path(__file__).resolve().parents[1] / "artifacts" / "profiles.json"
 
 LONG_SIDE = 512
 EPS = 0.01
@@ -21,6 +27,18 @@ LINE_FEATURES = ["edge_density", "direction", "straight_ratio", "roughness", "st
 NUMERIC_FEATURES = COLOR_FEATURES + LINE_FEATURES  # "palette"는 수치 비교에서 뺀다
 PALETTE_SIZE = 5
 PALETTE_SAMPLE_SIZE = 10_000
+FISHER_THRESHOLD = 0.10
+CALIBRATION_PATH = Path(__file__).resolve().parent.parent / "artifacts" / "calibration.json"
+DEFAULT_CV_TEMPERATURE = 1.0
+
+
+def _load_cv_temperature(calibration_path: Path | None = None) -> float:
+    """calibration.json의 T_cv를 읽고, 파일이나 키가 없으면 1.0을 돌려준다."""
+    target = CALIBRATION_PATH if calibration_path is None else calibration_path
+    if target.exists():
+        payload = json.loads(target.read_text(encoding="utf-8"))
+        return float(payload.get("T_cv", DEFAULT_CV_TEMPERATURE))
+    return DEFAULT_CV_TEMPERATURE
 
 
 def _seed(*parts: bytes | str) -> int:
@@ -298,7 +316,8 @@ def _palette_and_diversity(img: np.ndarray) -> tuple[list[list[int]], float]:
 
 
 @lru_cache(maxsize=1)
-def _profiles() -> dict:
+def _fallback_profiles() -> dict:
+    """profiles.json이 아직 생성되지 않은 환경을 위한 결정적 기본 프로필."""
     rng = np.random.default_rng(_seed("profiles"))
     out = {}
     for artist in ARTISTS:
@@ -309,33 +328,103 @@ def _profiles() -> dict:
     return out
 
 
-def load_profiles() -> dict:
-    """{artist: {feature: (mean, std)}}. 실제 구현은 학습셋으로만 계산한다. (스텁: 가짜 프로필)"""
-    # TODO(#19): 스텁 — #19 artifacts/profiles.json 로드, 학습셋 기준 (담당 C)
-    return {a: dict(p) for a, p in _profiles().items()}
+@lru_cache(maxsize=4)
+def _cached_profiles(
+    path: str, stamp: tuple[int, int]
+) -> dict[str, dict[str, tuple[float, float]]]:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    return {
+        artist: {feat: (float(vals[0]), float(vals[1])) for feat, vals in feats.items()}
+        for artist, feats in raw.items()
+    }
 
 
-def predict_cv(features: dict, gray: bool = False) -> dict:
-    """OpenCV 관점 확률. {artist: prob}, 합 1.
-    z(a,f) = (x_f − μ) / max(σ, ε), D_a = mean_f z², p ∝ exp(−D_a / 2T). 스케치는 선 특징만 쓴다.
-    (스텁: T = 1, 피셔 점수 거르기는 #20)"""
-    # TODO(#20): 스텁 — #20 피셔 점수로 약한 특징 제외, #14 온도 T 적용 (담당 C)
-    T = 1.0
-    used = LINE_FEATURES if gray else NUMERIC_FEATURES
-    profiles = load_profiles()
-    names = list(profiles)
-    D = np.array(
-        [
-            np.mean(
-                [
-                    ((features[f] - profiles[a][f][0]) / max(profiles[a][f][1], EPS)) ** 2
-                    for f in used
-                ]
+def load_profiles(path: str | Path | None = None) -> dict:
+    """{artist: {feature: (mean, std)}}. 학습셋으로 계산된 artifacts/profiles.json을 로드한다."""
+    target = Path(PROFILES_PATH if path is None else path)
+    if not target.exists():
+        if target.resolve() == PROFILES_PATH.resolve():
+            log.warning(
+                "profiles.json이 없어 기본 폴백 프로필을 사용합니다. build_profiles.py를 실행하세요."
             )
-            for a in names
-        ]
-    )
-    logits = -D / (2 * T)
+            return {a: dict(p) for a, p in _fallback_profiles().items()}
+        raise FileNotFoundError(f"프로필 파일을 찾을 수 없습니다: {target}")
+
+    stat = target.stat()
+    loaded = _cached_profiles(str(target.resolve()), (stat.st_mtime_ns, stat.st_size))
+    return {a: dict(p) for a, p in loaded.items()}
+
+
+def compute_fisher_scores(
+    profiles: dict[str, dict[str, tuple[float, float]]],
+    feature_names: list[str] | tuple[str, ...] = NUMERIC_FEATURES,
+) -> dict[str, float]:
+    """작가 간 분산 / 작가 내 평균 분산으로 각 특징의 피셔 판별 점수를 계산한다."""
+    if len(profiles) < 2:
+        return {f: 0.0 for f in feature_names}
+
+    artists = list(profiles)
+    scores: dict[str, float] = {}
+    for f in feature_names:
+        means = np.array([profiles[a][f][0] for a in artists], dtype=np.float64)
+        stds = np.array([profiles[a][f][1] for a in artists], dtype=np.float64)
+        between_var = float(np.var(means))
+        within_var = float(np.mean(stds**2))
+        scores[f] = between_var / max(within_var, 1e-8)
+    return scores
+
+
+def select_features(
+    profiles: dict[str, dict[str, tuple[float, float]]],
+    *,
+    gray: bool = False,
+    threshold: float = FISHER_THRESHOLD,
+) -> list[str]:
+    """피셔 점수가 임계값 이상인 특징만 선택한다. 모두 탈락하면 기본 후보를 유지한다."""
+    candidates = list(LINE_FEATURES if gray else NUMERIC_FEATURES)
+    if threshold <= 0.0 or len(profiles) < 2:
+        return candidates
+
+    scores = compute_fisher_scores(profiles, candidates)
+    selected = [f for f in candidates if scores[f] >= threshold]
+    return selected or candidates
+
+
+def predict_cv(
+    features: dict,
+    gray: bool = False,
+    *,
+    temperature: float | None = None,
+    fisher_threshold: float = FISHER_THRESHOLD,
+    profiles: dict[str, dict[str, tuple[float, float]]] | None = None,
+) -> dict[str, float]:
+    """OpenCV 관점 확률. {artist: prob}, 합 1.
+
+    z(a, f) = (x_f - μ) / max(σ, ε), D_a = mean_f [z² + 2·log max(σ, ε)], p ∝ exp(-D_a / (2T)).
+    피셔 점수가 임계값 미만인 약한 특징을 제외하고, 흑백 스케치는 선 특징만 사용한다.
+    """
+    active_temp = _load_cv_temperature() if temperature is None else float(temperature)
+    if active_temp <= 0.0:
+        raise ValueError("temperature는 0보다 커야 합니다.")
+
+    active_profiles = load_profiles() if profiles is None else profiles
+    if not active_profiles:
+        raise ValueError("프로필이 비어 있습니다.")
+
+    used = select_features(active_profiles, gray=gray, threshold=fisher_threshold)
+    names = list(active_profiles)
+    scores = []
+    for artist in names:
+        terms = []
+        for feat in used:
+            mean, std_raw = active_profiles[artist][feat]
+            std = max(float(std_raw), EPS)
+            z = (float(features[feat]) - float(mean)) / std
+            terms.append(z * z + 2.0 * float(np.log(std)))
+        scores.append(float(np.mean(terms)))
+
+    D = np.array(scores, dtype=np.float64)
+    logits = -D / (2.0 * active_temp)
     e = np.exp(logits - logits.max())
     p = e / e.sum()
     return {a: float(v) for a, v in zip(names, p)}

@@ -1,16 +1,88 @@
-"""B — `similar_works()` 동작 테스트 (#13).
+"""B — `classify.py` 동작 테스트.
 
-`tests/test_smoke.py`는 형식만 검사하므로, 실제 색인 기준 코사인 검색 동작을 여기서 확인한다.
-모델 함수(`data.embed_image`)는 `tests/conftest.py`가 자동으로 `tests/fakes.py`의 가짜로 바꿔 끼운다.
+- #8 `detect_type()`: CLIP zero-shot 유형 판별
+- #13 `similar_works()`: 실제 색인 기준 코사인 검색
+- #9 `_knn_logits()`·`_topk_accuracy()`: kNN 가중 투표 판정
+- #10 `_centroid_logits()`: 중심점 방식 판정
+- #11 `_fit_linear()`·`_linear_logits()` 등: 로지스틱 회귀 판정
+
+`tests/test_smoke.py`는 형식만 검사하므로 동작은 여기서 확인한다. 모델 함수(`data.embed_image`,
+`data.embed_text`)는 `tests/conftest.py`가 `tests/fakes.py`의 가짜로 바꿔 끼우므로 실제 CLIP은
+내려받지 않는다(`@pytest.mark.model` 없음).
 """
 
 from __future__ import annotations
+
+from contextlib import contextmanager
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from modules import classify, data
+
+# --- #8 detect_type() ------------------------------------------------------
+
+TYPES = {"photo", "painting", "sketch"}
+
+
+def _sample_emb() -> np.ndarray:
+    """가짜 `data.embed_image`로 만든 결정적 이미지 임베딩."""
+    img = np.random.default_rng(0).integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+    return data.embed_image(img)
+
+
+def test_detect_type_returns_valid_literal():
+    # happy path: 반환은 계약이 정한 세 리터럴 중 하나.
+    assert classify.detect_type(_sample_emb()) in TYPES
+
+
+def test_detect_type_deterministic():
+    # 같은 입력 → 같은 결과.
+    emb = _sample_emb()
+    assert classify.detect_type(emb) == classify.detect_type(emb)
+
+
+def test_detect_type_matches_prompt_class(monkeypatch):
+    # 각 유형을 한 축(one-hot)에 몰아주는 가짜로 바꿔, 그 축 벡터를 넣으면 해당 유형이
+    # 나오는지 확인한다. 핵심 정확성: 프로토타입·코사인 argmax가 제대로 작동하는가.
+    classes = list(classify.TYPE_PROMPTS)
+
+    def stub(texts):
+        if isinstance(texts, str):
+            texts = [texts]
+        rows = []
+        for text in texts:
+            vec = np.zeros(512, dtype=np.float32)
+            cls = next(c for c in classes if text in classify.TYPE_PROMPTS[c])
+            vec[classes.index(cls)] = 1.0
+            rows.append(vec)
+        return np.array(rows, dtype=np.float32)
+
+    monkeypatch.setattr(data, "embed_text", stub)
+
+    for i, cls in enumerate(classes):
+        basis = np.zeros(512, dtype=np.float32)
+        basis[i] = 1.0
+        assert classify.detect_type(basis) == cls
+
+
+def test_detect_type_scale_invariant():
+    # 방향이 같고 크기만 다른 입력은 같은 유형으로 분류된다(코사인 기반).
+    emb = _sample_emb()
+    assert classify.detect_type(emb) == classify.detect_type(emb * 3.0)
+
+
+def test_detect_type_nan_input_returns_valid_literal():
+    # NaN·inf가 섞인 입력이어도 None이 아니라 세 리터럴 중 하나를 돌려준다(계약).
+    emb = np.full(512, np.nan, dtype=np.float32)
+    assert classify.detect_type(emb) in TYPES
+    emb = _sample_emb().copy()
+    emb[0] = np.inf
+    assert classify.detect_type(emb) in TYPES
+
+
+# --- #13 similar_works() ---------------------------------------------------
 
 
 def _img() -> np.ndarray:
@@ -136,3 +208,558 @@ def test_similar_works_reads_by_position_not_label(monkeypatch):
     assert [w["id"] for w in works] == ["P0"]  # 코사인 0.9가 1위(행 위치 0)
     assert works[0]["artist"] == "artist-P0"
     assert works[0]["path"] == "data/P0.jpg"
+
+
+# --- #9 kNN 투표 방식 판정 (_knn_logits·_topk_accuracy) ------------------------------
+#
+# 작은 가짜 색인을 classify.load_index에 monkeypatch해 동작을 검증한다. 모델 다운로드가 없으므로
+# @pytest.mark.model은 쓰지 않는다. 임베딩은 추론을 쉽게 하려고 2차원 벡터를 쓴다(_l2_normalize는
+# 차원에 무관하므로 정상 동작한다).
+
+
+def _knn_index(
+    emb_rows: list[list[float]], artists: list[str], styles: list[str], splits: list[str]
+) -> dict:
+    """#9용 작은 가짜 색인. meta는 계약의 6개 열을 모두 가지고 attrs["fake"]=True."""
+    emb = np.array(emb_rows, dtype=np.float32)
+    n = len(emb_rows)
+    meta = pd.DataFrame(
+        {
+            "id": [f"w{i}" for i in range(n)],
+            "artist": artists,
+            "style": styles,
+            "genre": ["landscape"] * n,
+            "path": [f"data/w{i}.jpg" for i in range(n)],
+            "split": splits,
+        }
+    )
+    meta.attrs["fake"] = True
+    return {"emb": emb, "meta": meta}
+
+
+# FR1.1/FR1.5/FR1.7 — 반환 형식 (이름 목록, (n, 이름 수) z), 이름은 색인에서 읽혀 정렬됨
+def test_knn_logits_return_shape_and_sorted_names(monkeypatch):
+    idx = _knn_index(
+        [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+        ["Bob", "Ann", "Bob"],
+        ["s1", "s0", "s1"],
+        ["train", "train", "train"],
+    )
+    monkeypatch.setattr(classify, "load_index", lambda: idx)
+    E = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+
+    names, z = classify._knn_logits(E, k=2, by="artist")
+    assert names == ["Ann", "Bob"]  # 색인에서 읽어 정렬(개수 고정 아님)
+    assert z.shape == (2, 2)
+    assert np.all(np.isfinite(z))
+
+
+# FR1.2 — 이웃은 학습셋에서만 찾는다(val/test 행은 투표에 포함되지 않고 이름 목록에도 없다)
+def test_knn_logits_uses_train_only(monkeypatch):
+    idx = _knn_index(
+        [[0.6, 0.8], [1.0, 0.0], [1.0, 0.0]],
+        ["Ann", "Zed", "Zed"],
+        ["s0", "s1", "s1"],
+        ["train", "val", "test"],
+    )
+    monkeypatch.setattr(classify, "load_index", lambda: idx)
+
+    names, z = classify._knn_logits(np.array([[1.0, 0.0]], np.float32), k=1, by="artist")
+    assert names == ["Ann"]  # Zed는 train이 아니므로 이름 목록에 없다
+    assert z.shape == (1, 1)
+    assert z[0, 0] == pytest.approx(np.log(0.6 + 1e-3), abs=1e-6)  # Ann 투표 = 코사인 0.6
+
+
+# FR1.3/FR1.4 — 유사도 큰 이웃이 많은 이름의 z가 더 크다(가중 투표 합산)
+def test_knn_logits_weighted_vote_accumulates(monkeypatch):
+    idx = _knn_index(
+        [[1.0, 0.0], [0.8, 0.6], [0.1, float(np.sqrt(0.99))]],
+        ["Ann", "Ann", "Bob"],
+        ["s0", "s0", "s1"],
+        ["train", "train", "train"],
+    )
+    monkeypatch.setattr(classify, "load_index", lambda: idx)
+
+    names, z = classify._knn_logits(np.array([[1.0, 0.0]], np.float32), k=3, by="artist")
+    assert z[0, names.index("Ann")] > z[0, names.index("Bob")]
+    assert z[0, names.index("Ann")] == pytest.approx(np.log(1.0 + 0.8 + 1e-3), abs=1e-6)
+
+
+# FR1.4/FR1.5/NFR5 — 음수 유사도 clip → 모든 z 유한, 투표 0인 이름은 log(eps), eps 키워드 동작
+def test_knn_logits_clip_negative_and_eps_floor(monkeypatch):
+    idx = _knn_index(
+        [[1.0, 0.0], [0.0, 1.0]],
+        ["Ann", "Bob"],
+        ["s0", "s1"],
+        ["train", "train"],
+    )
+    monkeypatch.setattr(classify, "load_index", lambda: idx)
+
+    # 질의는 Ann과 코사인 1, Bob과 코사인 0 → Bob 투표 0 → log(기본 eps 1e-3)
+    names, z = classify._knn_logits(np.array([[1.0, 0.0]], np.float32), k=2, by="artist")
+    assert np.all(np.isfinite(z))
+    assert z[0, names.index("Bob")] == pytest.approx(np.log(1e-3), abs=1e-6)
+
+    # 모든 이웃과 음의 코사인 → 전부 clip 0 → 모든 z = log(eps), eps 키워드가 먹힌다
+    _, z_neg = classify._knn_logits(np.array([[-1.0, -1.0]], np.float32), k=2, by="artist", eps=0.5)
+    assert np.allclose(z_neg, np.log(0.5))
+
+
+# FR1.8/NFR1 — 이웃 선택 동점은 색인 행 위치가 앞선 쪽을 먼저(안정 정렬)
+def test_knn_logits_neighbor_tie_broken_by_position(monkeypatch):
+    idx = _knn_index(
+        [[1.0, 0.0], [1.0, 0.0]],  # 두 이웃 모두 코사인 1.0으로 동점
+        ["Ann", "Bob"],
+        ["s0", "s1"],
+        ["train", "train"],
+    )
+    monkeypatch.setattr(classify, "load_index", lambda: idx)
+
+    names, z = classify._knn_logits(np.array([[1.0, 0.0]], np.float32), k=1, by="artist")
+    assert z[0, names.index("Ann")] == pytest.approx(np.log(1.0 + 1e-3), abs=1e-6)  # 앞선 Ann
+    assert z[0, names.index("Bob")] == pytest.approx(np.log(1e-3), abs=1e-6)  # Bob 투표 없음
+
+
+# FR1.9 — 엣지 순서: k<=0 → ValueError, k 초과 → clamp, n==0 → (names, (0, 이름 수))
+def test_knn_logits_edge_order(monkeypatch):
+    idx = _knn_index(
+        [[1.0, 0.0], [0.0, 1.0]],
+        ["Ann", "Bob"],
+        ["s0", "s1"],
+        ["train", "train"],
+    )
+    monkeypatch.setattr(classify, "load_index", lambda: idx)
+
+    with pytest.raises(ValueError):
+        classify._knn_logits(np.array([[1.0, 0.0]], np.float32), k=0, by="artist")
+
+    _, z = classify._knn_logits(np.array([[1.0, 0.0]], np.float32), k=99, by="artist")
+    assert z.shape == (1, 2)  # k가 학습셋 크기 초과 → clamp, 오류 없음
+
+    names0, z0 = classify._knn_logits(np.empty((0, 2), np.float32), k=1, by="artist")
+    assert names0 == ["Ann", "Bob"]
+    assert z0.shape == (0, 2)  # n==0 → 빈 z
+
+
+# FR1.9 — 학습셋이 비면 n과 무관하게 ValueError(학습셋·k 검사를 n 처리보다 먼저)
+def test_knn_logits_empty_train_raises_regardless_of_n(monkeypatch):
+    idx = _knn_index(
+        [[1.0, 0.0], [0.0, 1.0]],
+        ["Ann", "Bob"],
+        ["s0", "s1"],
+        ["val", "test"],  # train 없음
+    )
+    monkeypatch.setattr(classify, "load_index", lambda: idx)
+
+    with pytest.raises(ValueError):
+        classify._knn_logits(np.array([[1.0, 0.0]], np.float32), k=1, by="artist")
+    with pytest.raises(ValueError):  # 입력 0장이어도 학습셋이 비면 ValueError
+        classify._knn_logits(np.empty((0, 2), np.float32), k=1, by="artist")
+
+
+# FR2.2/FR2.4 — dict {k: 정확도} 반환, 상위 선택 동점은 이름순, 미지 label은 오답
+def test_topk_accuracy_counts_name_order_tie_and_unknown_label():
+    names = ["Ann", "Bob", "Cindy"]
+    z = np.array(
+        [
+            [2.0, 1.0, 0.0],  # 최고 Ann
+            [0.0, 1.0, 1.0],  # Bob·Cindy 동점 최고 → 이름순으로 Bob이 Top-1
+            [0.0, 0.0, 2.0],  # 최고 Cindy
+        ]
+    )
+    labels = ["Ann", "Bob", "Zed"]  # Zed는 names에 없음 → 오답(오류 아님)
+    acc = classify._topk_accuracy(z, names, labels, ks=(1,))
+    assert acc == {1: pytest.approx(2 / 3)}  # Ann·Bob 정답, Zed 오답
+
+
+# FR2.4/FR2.5 — ks 초과 clamp, 행 수≠labels·ks<=0 → ValueError
+def test_topk_accuracy_clamp_and_value_errors():
+    names = ["Ann", "Bob"]
+    z = np.array([[2.0, 1.0], [1.0, 2.0]])
+    labels = ["Ann", "Bob"]
+
+    acc = classify._topk_accuracy(z, names, labels, ks=(1, 5))
+    assert acc[1] == pytest.approx(1.0)
+    assert acc[5] == pytest.approx(1.0)  # ks=5 → 이름 수 2로 clamp, 키는 5 유지
+
+    with pytest.raises(ValueError):  # 행 수 != labels 길이
+        classify._topk_accuracy(z, names, ["Ann"], ks=(1,))
+    with pytest.raises(ValueError):  # ks<=0
+        classify._topk_accuracy(z, names, labels, ks=(0,))
+
+
+# --- #10 centroid
+
+
+def _centroid_index(rows: list[tuple]) -> dict:
+    """중심점 테스트용 작은 색인. rows는 (id, artist, style, split, emb_row) 튜플 목록.
+    meta는 계약대로 6개 열(id, artist, style, genre, path, split)을 모두 가진다."""
+    ids = [r[0] for r in rows]
+    meta = pd.DataFrame(
+        {
+            "id": ids,
+            "artist": [r[1] for r in rows],
+            "style": [r[2] for r in rows],
+            "genre": ["landscape"] * len(rows),
+            "path": [f"data/{i}.jpg" for i in ids],
+            "split": [r[3] for r in rows],
+        }
+    )
+    emb = np.array([r[4] for r in rows], dtype=np.float32)
+    return {"emb": emb, "meta": meta}
+
+
+@contextmanager
+def _fake_centroids(monkeypatch, idx: dict):
+    """가짜 색인을 끼우고, `_centroids`가 `lru_cache`이므로 전후로 캐시를 비운다."""
+    monkeypatch.setattr(classify, "load_index", lambda: idx)
+    classify._centroids.cache_clear()
+    try:
+        yield
+    finally:
+        classify._centroids.cache_clear()
+
+
+# FR3.2 — 중심점에는 학습셋(split=="train")만 쓰인다(비학습 행이 섞이면 결과가 달라짐)
+def test_centroid_logits_uses_train_split_only(monkeypatch):
+    # artist "A": train 2행([1,0,0])과 val 1행([0,1,0]). val이 섞이면 A 중심점이 [0,1,0] 쪽으로 이동.
+    idx = _centroid_index(
+        [
+            ("a1", "A", "sA", "train", [1.0, 0.0, 0.0]),
+            ("a2", "A", "sA", "train", [1.0, 0.0, 0.0]),
+            ("a3", "A", "sA", "val", [0.0, 1.0, 0.0]),
+            ("b1", "B", "sB", "train", [0.0, 0.0, 1.0]),
+        ]
+    )
+    with _fake_centroids(monkeypatch, idx):
+        names, z = classify._centroid_logits(np.array([[1.0, 0.0, 0.0]]), "artist", scale=1.0)
+        assert names == ["A", "B"]
+        # 학습셋만 쓰면 A 중심점은 [1,0,0] → [1,0,0]과 코사인 1.0. val이 섞였다면 ~0.894로 줄어든다.
+        assert z[0, names.index("A")] == pytest.approx(1.0)
+
+
+# FR3.3 — 어떤 중심점에 가장 가까운 입력이면 그 이름의 z가 최댓값(argmax)이다
+def test_centroid_logits_nearest_centroid_has_largest_z(monkeypatch):
+    idx = _centroid_index(
+        [
+            ("a", "A", "sA", "train", [1.0, 0.0, 0.0]),
+            ("b", "B", "sB", "train", [0.0, 1.0, 0.0]),
+            ("c", "C", "sC", "train", [0.0, 0.0, 1.0]),
+        ]
+    )
+    with _fake_centroids(monkeypatch, idx):
+        names, z = classify._centroid_logits(np.array([[0.9, 0.1, 0.0]]), "artist")
+        assert names[int(np.argmax(z[0]))] == "A"  # A 중심점에 가장 가깝다
+
+
+# FR3.4 — scale은 z에 선형으로 반영된다(2배 → z 2배)
+def test_centroid_logits_scale_is_linear(monkeypatch):
+    idx = _centroid_index(
+        [
+            ("a", "A", "sA", "train", [1.0, 0.0, 0.0]),
+            ("b", "B", "sB", "train", [0.0, 1.0, 0.0]),
+        ]
+    )
+    E = np.array([[0.8, 0.6, 0.0]])
+    with _fake_centroids(monkeypatch, idx):
+        _, z1 = classify._centroid_logits(E, "artist", scale=5.0)
+        _, z2 = classify._centroid_logits(E, "artist", scale=10.0)
+        assert z2 == pytest.approx(2.0 * z1)
+
+
+# FR2.1/FR3.5 — 1차원 입력이면 ValueError
+def test_centroid_logits_rejects_1d_input(monkeypatch):
+    idx = _centroid_index([("a", "A", "sA", "train", [1.0, 0.0, 0.0])])
+    with _fake_centroids(monkeypatch, idx), pytest.raises(ValueError):
+        classify._centroid_logits(np.array([1.0, 0.0, 0.0]), "artist")
+
+
+# FR2.2/FR3.5 — 0장 입력이면 예외 없이 (이름 목록, (0, 이름 수) z)를 돌려준다
+def test_centroid_logits_zero_rows_returns_empty_z(monkeypatch):
+    idx = _centroid_index(
+        [
+            ("a", "A", "sA", "train", [1.0, 0.0, 0.0]),
+            ("b", "B", "sB", "train", [0.0, 1.0, 0.0]),
+        ]
+    )
+    with _fake_centroids(monkeypatch, idx):
+        names, z = classify._centroid_logits(np.zeros((0, 3), dtype=np.float32), "artist")
+        assert z.shape == (0, len(names))
+
+
+# FR2.3/FR3.5 — scale <= 0이면 ValueError
+def test_centroid_logits_rejects_non_positive_scale(monkeypatch):
+    idx = _centroid_index([("a", "A", "sA", "train", [1.0, 0.0, 0.0])])
+    with _fake_centroids(monkeypatch, idx):
+        E = np.array([[1.0, 0.0, 0.0]])
+        with pytest.raises(ValueError):
+            classify._centroid_logits(E, "artist", scale=0.0)
+        with pytest.raises(ValueError):
+            classify._centroid_logits(E, "artist", scale=-1.0)
+
+
+# --- #11 logreg -------------------------------------------------------------
+# 선형 분류기(로지스틱 회귀) `_fit_linear`/`_save_linear`/`_load_linear`/`_linear_logits`
+# 동작 테스트. 형식 검사는 `tests/test_smoke.py`가 하므로 건드리지 않는다.
+
+
+def _linear_index(dim: int = 8) -> dict:
+    """train/val 섞인 가짜 색인. 학습셋은 class A(0번 축)·B(1번 축) 두 개,
+    검증셋은 학습에 없는 class C(2번 축)로 둬서 "학습셋만 사용"을 확인할 수 있게 한다."""
+    rng = np.random.default_rng(0)
+    emb_rows: list[np.ndarray] = []
+    artist: list[str] = []
+    style: list[str] = []
+    split: list[str] = []
+
+    def add(axis: int, cls: str, sp: str, n: int) -> None:
+        for _ in range(n):
+            v = rng.normal(0.0, 0.03, size=dim).astype(np.float32)
+            v[axis] += 1.0
+            emb_rows.append(v)
+            artist.append(cls)
+            style.append(f"s{cls}")
+            split.append(sp)
+
+    add(0, "A", "train", 6)
+    add(1, "B", "train", 6)
+    add(2, "C", "val", 4)  # 학습에 없는 라벨: 클래스에 영향 주면 안 됨
+    emb = np.array(emb_rows, dtype=np.float32)
+    meta = pd.DataFrame(
+        {
+            "id": [str(i) for i in range(len(artist))],
+            "artist": artist,
+            "style": style,
+            "genre": ["landscape"] * len(artist),
+            "path": [f"data/{i}.jpg" for i in range(len(artist))],
+            "split": split,
+        }
+    )
+    return {"emb": emb, "meta": meta}
+
+
+def _biased(dim: int, axis: int) -> np.ndarray:
+    """특정 축 쪽으로 치우친 입력 1장 (shape (1, dim))."""
+    v = np.zeros((1, dim), dtype=np.float32)
+    v[0, axis] = 1.0
+    return v
+
+
+# FR2.1 — 학습셋(train)만으로 학습한다: val 라벨 "C"는 클래스에 들어가지 않는다
+def test_fit_linear_uses_train_split_only(monkeypatch):
+    classify._load_linear.cache_clear()
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+
+    model = classify._fit_linear("artist")
+    assert list(model.classes_) == ["A", "B"]  # "C"(val) 없음
+
+    style_model = classify._fit_linear("style")
+    assert list(style_model.classes_) == ["sA", "sB"]  # "sC"(val) 없음
+
+
+# FR5.4 — 특정 클래스 쪽으로 치우친 입력은 그 이름의 z가 최대
+def test_linear_logits_biased_input_argmax(monkeypatch):
+    classify._load_linear.cache_clear()
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+    model = classify._fit_linear("artist")
+
+    names, z = classify._linear_logits(_biased(8, 0), "artist", model=model)
+    assert names[int(np.argmax(z[0]))] == "A"  # 0번 축 → A
+
+    names, z = classify._linear_logits(_biased(8, 1), "artist", model=model)
+    assert names[int(np.argmax(z[0]))] == "B"  # 1번 축 → B
+
+
+# FR3, FR4, NFR1 — 저장→로드 라운드트립 후 로짓이 동일
+def test_linear_logits_save_load_roundtrip(tmp_path, monkeypatch):
+    classify._load_linear.cache_clear()
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+    models = {"artist": classify._fit_linear("artist"), "style": classify._fit_linear("style")}
+
+    path = tmp_path / "linear.pkl"
+    classify._save_linear(models, path=path)
+    assert path.exists()
+
+    loaded = classify._load_linear(path)
+    assert loaded["sklearn_version"] == __import__("sklearn").__version__
+    assert loaded["C"] == {"artist": 1.0, "style": 1.0}
+
+    E = _biased(8, 0)
+    names_fit, z_fit = classify._linear_logits(E, "artist", model=models["artist"])
+    names_load, z_load = classify._linear_logits(E, "artist", model=loaded["artist"])
+    assert names_fit == names_load
+    assert np.array_equal(z_fit, z_load)
+
+
+# FR5.5 — 반환 모양: (이름 목록, z), z.shape == (n, 이름 수), 이름 = classes_ 정렬
+def test_linear_logits_shape(monkeypatch):
+    classify._load_linear.cache_clear()
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+    model = classify._fit_linear("artist")
+
+    E = np.concatenate([_biased(8, 0), _biased(8, 1)], axis=0)  # n=2
+    names, z = classify._linear_logits(E, "artist", model=model)
+    assert names == list(model.classes_) == ["A", "B"]
+    assert isinstance(names, list)
+    assert z.shape == (2, len(names))  # 이진 분류를 (n, 이름 수)로 맞춤
+
+
+# FR5.2 — 1차원 입력이면 ValueError
+def test_linear_logits_rejects_1d(monkeypatch):
+    classify._load_linear.cache_clear()
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+    model = classify._fit_linear("artist")
+
+    with pytest.raises(ValueError):
+        classify._linear_logits(np.zeros(8, dtype=np.float32), "artist", model=model)
+
+
+# FR5.3 — 0장 입력이면 (이름 목록, (0, 이름 수))
+def test_linear_logits_empty_input(monkeypatch):
+    classify._load_linear.cache_clear()
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+    model = classify._fit_linear("artist")
+
+    names, z = classify._linear_logits(np.zeros((0, 8), dtype=np.float32), "artist", model=model)
+    assert names == ["A", "B"]
+    assert z.shape == (0, 2)
+
+
+# FR4.2 — 없는 경로로 로드하면 알기 쉬운 FileNotFoundError
+def test_load_linear_missing_file(tmp_path):
+    classify._load_linear.cache_clear()
+    missing = tmp_path / "does-not-exist.pkl"
+    with pytest.raises(FileNotFoundError) as exc:
+        classify._load_linear(missing)
+    assert str(missing) in str(exc.value)  # 경로를 알려 준다
+
+
+# FR5.4, NFR2 (R1) — [0, z]로 쌓은 덕에 softmax(z)가 model.predict_proba와 일치한다
+def test_linear_logits_softmax_matches_predict_proba(monkeypatch):
+    classify._load_linear.cache_clear()
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+    model = classify._fit_linear("artist")  # 2클래스(A, B)
+
+    E = np.concatenate([_biased(8, 0), _biased(8, 1)], axis=0)  # n=2
+    _, z = classify._linear_logits(E, "artist", model=model)
+    e = np.exp(z - z.max(axis=1, keepdims=True))
+    softmax = e / e.sum(axis=1, keepdims=True)
+    proba = model.predict_proba(classify._l2_normalize(E))
+    assert np.allclose(softmax, proba)
+
+
+# FR3.1 (R2) — 같은 경로 재저장 시 cache_clear 덕에 새 C가 다시 읽힌다
+def test_save_linear_resave_updates_cache(tmp_path, monkeypatch):
+    classify._load_linear.cache_clear()
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+    path = tmp_path / "linear.pkl"
+
+    m1 = {
+        "artist": classify._fit_linear("artist", C=1.0),
+        "style": classify._fit_linear("style", C=1.0),
+    }
+    classify._save_linear(m1, path=path)
+    assert classify._load_linear(path)["C"] == {"artist": 1.0, "style": 1.0}
+
+    m2 = {
+        "artist": classify._fit_linear("artist", C=0.1),
+        "style": classify._fit_linear("style", C=0.1),
+    }
+    classify._save_linear(m2, path=path)
+    assert classify._load_linear(path)["C"] == {"artist": 0.1, "style": 0.1}
+
+
+# --- #12 predict_clip -------------------------------------------------------
+# predict_clip()을 #12에서 로지스틱 회귀 방식으로 교체했다. 실제 artifacts/linear.pkl에 쓰지 않고
+# 작은 가짜 색인(_linear_index, dim=8)으로 _fit_linear한 모델을 classify._load_linear에 monkeypatch로
+# 끼운다. predict_clip은 _linear_logits(E, by)를 model 인자 없이 부르므로 _load_linear()[by]를 쓴다.
+
+DIM = 8
+
+
+def _fake_linear_models(monkeypatch):
+    """`_linear_index`로 학습한 모델을 `classify._load_linear`에 끼운다(실제 파일 미사용).
+
+    predict_clip은 `_linear_logits(E, by)`를 model 인자 없이 부르므로 `_load_linear()[by]`가
+    이 모델을 돌려주게 한다. `_load_linear`는 `@lru_cache`라 바꿔 끼우기 전에 캐시를 비운다.
+    """
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+    model = classify._fit_linear("artist")  # classes_ = ["A", "B"]
+    classify._load_linear.cache_clear()
+    monkeypatch.setattr(classify, "_load_linear", lambda *a, **k: {"artist": model, "style": model})
+    return model
+
+
+# FR3.1 ① — artists·styles 확률이 각각 합 1
+def test_predict_clip_probs_sum_to_one(monkeypatch):
+    _fake_linear_models(monkeypatch)
+    out = classify.predict_clip(_biased(DIM, 0)[0])  # 1차원 (8,)
+    assert out["artists"] and out["styles"]
+    assert sum(out["artists"].values()) == pytest.approx(1.0)
+    assert sum(out["styles"].values()) == pytest.approx(1.0)
+
+
+# FR3.1 ② — 학습 클래스 쪽으로 치우친 입력의 1위가 그 이름
+def test_predict_clip_biased_input_is_top1(monkeypatch):
+    _fake_linear_models(monkeypatch)
+    out_a = classify.predict_clip(_biased(DIM, 0)[0])
+    assert max(out_a["artists"], key=out_a["artists"].get) == "A"  # 0번 축 → A
+    out_b = classify.predict_clip(_biased(DIM, 1)[0])
+    assert max(out_b["artists"], key=out_b["artists"].get) == "B"  # 1번 축 → B
+
+
+# FR3.1 ③ — T_clip을 키우면 분포가 평평해진다(1위 확률이 작아진다)
+def test_predict_clip_higher_temperature_flattens(monkeypatch):
+    _fake_linear_models(monkeypatch)
+    emb = _biased(DIM, 0)[0]
+
+    monkeypatch.setattr(
+        classify, "load_calibration", lambda: {**classify.DEFAULT_CALIBRATION, "T_clip": 1.0}
+    )
+    low_t_top = max(classify.predict_clip(emb)["artists"].values())
+
+    monkeypatch.setattr(
+        classify, "load_calibration", lambda: {**classify.DEFAULT_CALIBRATION, "T_clip": 100.0}
+    )
+    high_t_top = max(classify.predict_clip(emb)["artists"].values())
+
+    assert high_t_top < low_t_top  # T가 크면 1위 확률이 작아진다
+
+
+# FR3.1 ④ — 1차원 (dim,) 입력을 예외 없이 받는다(내부에서 (1, dim)으로 감싼다)
+def test_predict_clip_accepts_1d_input(monkeypatch):
+    _fake_linear_models(monkeypatch)
+    emb = np.zeros(DIM, dtype=np.float32)
+    emb[0] = 1.0
+    out = classify.predict_clip(emb)  # 예외가 나면 실패
+    assert set(out) == {"artists", "styles"}
+
+
+# FR3.1 ⑤ — 반환 확률 값은 파이썬 float, 이름은 str
+def test_predict_clip_returns_native_python_types(monkeypatch):
+    _fake_linear_models(monkeypatch)
+    out = classify.predict_clip(_biased(DIM, 0)[0])
+    for side in ("artists", "styles"):
+        assert all(type(p) is float for p in out[side].values())
+        assert all(type(n) is str for n in out[side])
+
+
+# FR3.2 — 저장된 sklearn_version이 현재와 다르면 _load_linear가 경고를 남긴다(로드는 성공)
+def test_load_linear_warns_on_sklearn_version_mismatch(tmp_path, monkeypatch):
+    import joblib
+
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+    models = {"artist": classify._fit_linear("artist"), "style": classify._fit_linear("style")}
+    path = tmp_path / "linear.pkl"
+    classify._save_linear(models, path=path)
+
+    # 저장된 payload의 sklearn_version만 현재와 다른 값으로 바꿔 다시 저장한다.
+    payload = joblib.load(path)
+    payload["sklearn_version"] = "0.0.0-test"
+    joblib.dump(payload, path)
+
+    classify._load_linear.cache_clear()
+    with pytest.warns(UserWarning, match="scikit-learn"):
+        loaded = classify._load_linear(path)
+    assert loaded["artist"] is not None  # 경고가 나도 로드는 성공한다
+    classify._load_linear.cache_clear()
