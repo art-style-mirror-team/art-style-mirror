@@ -463,3 +463,38 @@ def test_predict_cv_integrates_with_loaded_profiles():
     if features.PROFILES_PATH.exists():
         selected = features.select_features(features.load_profiles(), gray=False)
         assert "contrast" not in selected
+
+
+def test_predict_cv_reads_temperature_from_calibration_file(tmp_path, monkeypatch):
+    profiles = _synthetic_profiles()
+    sample = {
+        f: profiles["Artist A"][f][0] * 0.52 + profiles["Artist B"][f][0] * 0.48
+        for f in features.NUMERIC_FEATURES
+    }
+    missing_cal = tmp_path / "missing_calibration.json"
+    monkeypatch.setattr(features, "CALIBRATION_PATH", missing_cal)
+
+    default_probs = features.predict_cv(sample, profiles=profiles)
+    unit_probs = features.predict_cv(sample, temperature=1.0, profiles=profiles)
+    assert default_probs == pytest.approx(unit_probs)
+
+    cal_file = tmp_path / "calibration.json"
+    cal_file.write_text('{"T_clip": 1.2, "T_cv": 0.4, "w": 0.8}', encoding="utf-8")
+    monkeypatch.setattr(features, "CALIBRATION_PATH", cal_file)
+
+    loaded_probs = features.predict_cv(sample, profiles=profiles)
+    explicit_probs = features.predict_cv(sample, temperature=0.4, profiles=profiles)
+    assert loaded_probs == pytest.approx(explicit_probs)
+    assert loaded_probs["Artist A"] > unit_probs["Artist A"]
+
+
+def test_predict_cv_log_sigma_penalizes_high_variance_artist():
+    tight = {f: (0.5, 0.1) for f in features.NUMERIC_FEATURES}
+    wide = {f: (0.5, 2.0) for f in features.NUMERIC_FEATURES}
+    tight["contrast"] = (0.5, 1.0)
+    wide["contrast"] = (0.51, 1.0)
+    profiles = {"Tight Artist": tight, "Wide Artist": wide}
+    sample = {f: 0.5 for f in features.NUMERIC_FEATURES}
+
+    probs = features.predict_cv(sample, temperature=1.0, profiles=profiles)
+    assert probs["Tight Artist"] > probs["Wide Artist"]
