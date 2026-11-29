@@ -363,12 +363,16 @@ def render_card(result: dict) -> tuple[str, Figure]:
         listed = ", ".join(names[:-1] + [_josa(names[-1], "이/가")])
         lines.append(f"**CLIP이 본 특징**: {listed} {KEYWORD_TAIL}")
 
+    # 색·선 대조: 순위는 fuse()가(사실상 CLIP이) 정하므로 "1위인 이유"가 아니라 1·2위 평균과
+    # 수치를 견준 결과로 쓴다. 검증셋에서 최종 1위가 OpenCV 1위인 경우는 27%뿐이었다.
     comp = result["comparison"]
+    cv_label = "선 대조" if gray else "색·선 대조"
     if comp["why_top1"]:
         why = _josa(_ko_list(comp["why_top1"]), "이/가")
-        lines.append(f"**{top1}인 이유**: {why} {top1} 평균에 더 가까워요.")
+        than = f"{top2}보다 " if top2 and top2 != top1 else ""
+        lines.append(f"**{cv_label}**: {why} {than}{top1} 평균에 더 가까워요.")
     if top2 and comp["toward_top2"]:
-        lines.append(f"**{top2} 느낌이 나는 부분**: {_ko_list(comp['toward_top2'])}")
+        lines.append(f"**{top2} 쪽에 더 가까운 점**: {_ko_list(comp['toward_top2'])}")
 
     if result["similar"]:
         lines.append(
