@@ -667,3 +667,99 @@ def test_save_linear_resave_updates_cache(tmp_path, monkeypatch):
     }
     classify._save_linear(m2, path=path)
     assert classify._load_linear(path)["C"] == {"artist": 0.1, "style": 0.1}
+
+
+# --- #12 predict_clip -------------------------------------------------------
+# predict_clip()을 #12에서 로지스틱 회귀 방식으로 교체했다. 실제 artifacts/linear.pkl에 쓰지 않고
+# 작은 가짜 색인(_linear_index, dim=8)으로 _fit_linear한 모델을 classify._load_linear에 monkeypatch로
+# 끼운다. predict_clip은 _linear_logits(E, by)를 model 인자 없이 부르므로 _load_linear()[by]를 쓴다.
+
+DIM = 8
+
+
+def _fake_linear_models(monkeypatch):
+    """`_linear_index`로 학습한 모델을 `classify._load_linear`에 끼운다(실제 파일 미사용).
+
+    predict_clip은 `_linear_logits(E, by)`를 model 인자 없이 부르므로 `_load_linear()[by]`가
+    이 모델을 돌려주게 한다. `_load_linear`는 `@lru_cache`라 바꿔 끼우기 전에 캐시를 비운다.
+    """
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+    model = classify._fit_linear("artist")  # classes_ = ["A", "B"]
+    classify._load_linear.cache_clear()
+    monkeypatch.setattr(classify, "_load_linear", lambda *a, **k: {"artist": model, "style": model})
+    return model
+
+
+# FR3.1 ① — artists·styles 확률이 각각 합 1
+def test_predict_clip_probs_sum_to_one(monkeypatch):
+    _fake_linear_models(monkeypatch)
+    out = classify.predict_clip(_biased(DIM, 0)[0])  # 1차원 (8,)
+    assert out["artists"] and out["styles"]
+    assert sum(out["artists"].values()) == pytest.approx(1.0)
+    assert sum(out["styles"].values()) == pytest.approx(1.0)
+
+
+# FR3.1 ② — 학습 클래스 쪽으로 치우친 입력의 1위가 그 이름
+def test_predict_clip_biased_input_is_top1(monkeypatch):
+    _fake_linear_models(monkeypatch)
+    out_a = classify.predict_clip(_biased(DIM, 0)[0])
+    assert max(out_a["artists"], key=out_a["artists"].get) == "A"  # 0번 축 → A
+    out_b = classify.predict_clip(_biased(DIM, 1)[0])
+    assert max(out_b["artists"], key=out_b["artists"].get) == "B"  # 1번 축 → B
+
+
+# FR3.1 ③ — T_clip을 키우면 분포가 평평해진다(1위 확률이 작아진다)
+def test_predict_clip_higher_temperature_flattens(monkeypatch):
+    _fake_linear_models(monkeypatch)
+    emb = _biased(DIM, 0)[0]
+
+    monkeypatch.setattr(
+        classify, "load_calibration", lambda: {**classify.DEFAULT_CALIBRATION, "T_clip": 1.0}
+    )
+    low_t_top = max(classify.predict_clip(emb)["artists"].values())
+
+    monkeypatch.setattr(
+        classify, "load_calibration", lambda: {**classify.DEFAULT_CALIBRATION, "T_clip": 100.0}
+    )
+    high_t_top = max(classify.predict_clip(emb)["artists"].values())
+
+    assert high_t_top < low_t_top  # T가 크면 1위 확률이 작아진다
+
+
+# FR3.1 ④ — 1차원 (dim,) 입력을 예외 없이 받는다(내부에서 (1, dim)으로 감싼다)
+def test_predict_clip_accepts_1d_input(monkeypatch):
+    _fake_linear_models(monkeypatch)
+    emb = np.zeros(DIM, dtype=np.float32)
+    emb[0] = 1.0
+    out = classify.predict_clip(emb)  # 예외가 나면 실패
+    assert set(out) == {"artists", "styles"}
+
+
+# FR3.1 ⑤ — 반환 확률 값은 파이썬 float, 이름은 str
+def test_predict_clip_returns_native_python_types(monkeypatch):
+    _fake_linear_models(monkeypatch)
+    out = classify.predict_clip(_biased(DIM, 0)[0])
+    for side in ("artists", "styles"):
+        assert all(type(p) is float for p in out[side].values())
+        assert all(type(n) is str for n in out[side])
+
+
+# FR3.2 — 저장된 sklearn_version이 현재와 다르면 _load_linear가 경고를 남긴다(로드는 성공)
+def test_load_linear_warns_on_sklearn_version_mismatch(tmp_path, monkeypatch):
+    import joblib
+
+    monkeypatch.setattr(classify, "load_index", _linear_index)
+    models = {"artist": classify._fit_linear("artist"), "style": classify._fit_linear("style")}
+    path = tmp_path / "linear.pkl"
+    classify._save_linear(models, path=path)
+
+    # 저장된 payload의 sklearn_version만 현재와 다른 값으로 바꿔 다시 저장한다.
+    payload = joblib.load(path)
+    payload["sklearn_version"] = "0.0.0-test"
+    joblib.dump(payload, path)
+
+    classify._load_linear.cache_clear()
+    with pytest.warns(UserWarning, match="scikit-learn"):
+        loaded = classify._load_linear(path)
+    assert loaded["artist"] is not None  # 경고가 나도 로드는 성공한다
+    classify._load_linear.cache_clear()
