@@ -340,3 +340,161 @@ def test_color_features_differ_between_bright_and_dark_images():
     assert bright_features["saturation"] > dark_features["saturation"]
     assert bright_features["warmth"] > dark_features["warmth"]
     assert bright_features["color_diversity"] > dark_features["color_diversity"]
+
+
+def _synthetic_profiles() -> dict[str, dict[str, tuple[float, float]]]:
+    """판별력이 높은 특징과 약한 특징(contrast)이 섞인 테스트용 프로필."""
+    base_a = {
+        "brightness": (0.20, 0.05),
+        "contrast": (0.50, 0.20),
+        "saturation": (0.20, 0.05),
+        "warmth": (0.30, 0.05),
+        "color_diversity": (0.25, 0.05),
+        "edge_density": (0.15, 0.04),
+        "direction": (0.20, 0.05),
+        "straight_ratio": (0.10, 0.04),
+        "roughness": (0.20, 0.05),
+        "stroke_length": (0.15, 0.04),
+    }
+    base_b = {
+        "brightness": (0.80, 0.05),
+        "contrast": (0.52, 0.20),  # 피셔 점수 0.0025 (< 0.10)
+        "saturation": (0.80, 0.05),
+        "warmth": (0.75, 0.05),
+        "color_diversity": (0.80, 0.05),
+        "edge_density": (0.70, 0.04),
+        "direction": (0.80, 0.05),
+        "straight_ratio": (0.85, 0.04),
+        "roughness": (0.75, 0.05),
+        "stroke_length": (0.70, 0.04),
+    }
+    return {"Artist A": base_a, "Artist B": base_b}
+
+
+def test_compute_fisher_scores_separates_strong_and_weak_features():
+    profiles = _synthetic_profiles()
+    scores = features.compute_fisher_scores(profiles)
+
+    assert scores["contrast"] < features.FISHER_THRESHOLD
+    assert scores["brightness"] > features.FISHER_THRESHOLD
+    assert scores["straight_ratio"] > features.FISHER_THRESHOLD
+
+
+def test_select_features_excludes_weak_features_and_respects_gray():
+    profiles = _synthetic_profiles()
+
+    color_selected = features.select_features(profiles, gray=False)
+    gray_selected = features.select_features(profiles, gray=True)
+
+    assert "contrast" not in color_selected
+    assert "brightness" in color_selected
+    assert set(gray_selected) == set(LINE_FEATURES)
+
+
+def test_select_features_falls_back_when_all_features_below_threshold():
+    identical = {
+        "Artist A": {f: (0.5, 0.2) for f in features.NUMERIC_FEATURES},
+        "Artist B": {f: (0.5, 0.2) for f in features.NUMERIC_FEATURES},
+    }
+
+    assert features.select_features(identical, gray=False) == list(features.NUMERIC_FEATURES)
+    assert features.select_features(identical, gray=True) == list(LINE_FEATURES)
+
+
+def test_predict_cv_returns_valid_probabilities_and_ignores_weak_features():
+    profiles = _synthetic_profiles()
+    sample = {
+        f: profiles["Artist A"][f][0] * 0.52 + profiles["Artist B"][f][0] * 0.48
+        for f in features.NUMERIC_FEATURES
+    }
+    sample_extreme_contrast = {**sample, "contrast": 9.9}
+
+    probs_base = features.predict_cv(sample, temperature=1.0, profiles=profiles)
+    probs_extreme = features.predict_cv(sample_extreme_contrast, temperature=1.0, profiles=profiles)
+    probs_unfiltered = features.predict_cv(
+        sample_extreme_contrast, temperature=1.0, fisher_threshold=0.0, profiles=profiles
+    )
+
+    assert set(probs_base) == {"Artist A", "Artist B"}
+    assert all(type(v) is float and 0.0 <= v <= 1.0 for v in probs_base.values())
+    assert sum(probs_base.values()) == pytest.approx(1.0)
+    assert probs_base["Artist A"] > probs_base["Artist B"]
+    assert probs_base == pytest.approx(probs_extreme)
+    assert probs_unfiltered["Artist A"] != pytest.approx(probs_base["Artist A"], abs=1e-3)
+
+
+def test_predict_cv_grayscale_ignores_color_features():
+    profiles = _synthetic_profiles()
+    sample_a = {f: profiles["Artist A"][f][0] for f in features.NUMERIC_FEATURES}
+    sample_color_flipped = {
+        **sample_a,
+        **{f: profiles["Artist B"][f][0] for f in features.COLOR_FEATURES},
+    }
+
+    probs_original = features.predict_cv(sample_a, gray=True, profiles=profiles)
+    probs_flipped = features.predict_cv(sample_color_flipped, gray=True, profiles=profiles)
+
+    assert probs_original["Artist A"] > probs_original["Artist B"]
+    assert probs_original == pytest.approx(probs_flipped)
+
+
+def test_predict_cv_temperature_sharpness_and_validation():
+    profiles = _synthetic_profiles()
+    sample = {
+        f: profiles["Artist A"][f][0] * 0.52 + profiles["Artist B"][f][0] * 0.48
+        for f in features.NUMERIC_FEATURES
+    }
+
+    sharp = features.predict_cv(sample, temperature=0.5, profiles=profiles)
+    flat = features.predict_cv(sample, temperature=2.0, profiles=profiles)
+
+    assert sharp["Artist A"] > flat["Artist A"]
+    with pytest.raises(ValueError):
+        features.predict_cv(sample, temperature=0.0, profiles=profiles)
+
+
+def test_predict_cv_integrates_with_loaded_profiles():
+    feats = features.extract_features(_geometric_image())
+    probs = features.predict_cv(feats, gray=False)
+
+    assert len(probs) == len(features.load_profiles())
+    assert sum(probs.values()) == pytest.approx(1.0)
+    assert all(np.isfinite(v) and v >= 0.0 for v in probs.values())
+    if features.PROFILES_PATH.exists():
+        selected = features.select_features(features.load_profiles(), gray=False)
+        assert "contrast" not in selected
+
+
+def test_predict_cv_reads_temperature_from_calibration_file(tmp_path, monkeypatch):
+    profiles = _synthetic_profiles()
+    sample = {
+        f: profiles["Artist A"][f][0] * 0.52 + profiles["Artist B"][f][0] * 0.48
+        for f in features.NUMERIC_FEATURES
+    }
+    missing_cal = tmp_path / "missing_calibration.json"
+    monkeypatch.setattr(features, "CALIBRATION_PATH", missing_cal)
+
+    default_probs = features.predict_cv(sample, profiles=profiles)
+    unit_probs = features.predict_cv(sample, temperature=1.0, profiles=profiles)
+    assert default_probs == pytest.approx(unit_probs)
+
+    cal_file = tmp_path / "calibration.json"
+    cal_file.write_text('{"T_clip": 1.2, "T_cv": 0.4, "w": 0.8}', encoding="utf-8")
+    monkeypatch.setattr(features, "CALIBRATION_PATH", cal_file)
+
+    loaded_probs = features.predict_cv(sample, profiles=profiles)
+    explicit_probs = features.predict_cv(sample, temperature=0.4, profiles=profiles)
+    assert loaded_probs == pytest.approx(explicit_probs)
+    assert loaded_probs["Artist A"] > unit_probs["Artist A"]
+
+
+def test_predict_cv_log_sigma_penalizes_high_variance_artist():
+    tight = {f: (0.5, 0.1) for f in features.NUMERIC_FEATURES}
+    wide = {f: (0.5, 2.0) for f in features.NUMERIC_FEATURES}
+    tight["contrast"] = (0.5, 1.0)
+    wide["contrast"] = (0.51, 1.0)
+    profiles = {"Tight Artist": tight, "Wide Artist": wide}
+    sample = {f: 0.5 for f in features.NUMERIC_FEATURES}
+
+    probs = features.predict_cv(sample, temperature=1.0, profiles=profiles)
+    assert probs["Tight Artist"] > probs["Wide Artist"]
