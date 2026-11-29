@@ -33,7 +33,7 @@ DEFAULT_CV_TEMPERATURE = 1.0
 
 
 def _load_cv_temperature(calibration_path: Path | None = None) -> float:
-    """calibration.json? T_cv? ??, ???? ?? ??? 1.0? ????."""
+    """calibration.json의 T_cv를 읽고, 파일이나 키가 없으면 1.0을 돌려준다."""
     target = CALIBRATION_PATH if calibration_path is None else calibration_path
     if target.exists():
         payload = json.loads(target.read_text(encoding="utf-8"))
@@ -398,18 +398,18 @@ def predict_cv(
     fisher_threshold: float = FISHER_THRESHOLD,
     profiles: dict[str, dict[str, tuple[float, float]]] | None = None,
 ) -> dict[str, float]:
-    """OpenCV ?? ??. {artist: prob}, ? 1.
+    """OpenCV 관점 확률. {artist: prob}, 합 1.
 
-    z(a, f) = (x_f - ?) / max(?, ?), D_a = mean_f [z? + 2 log max(?, ?)], p ? exp(-D_a / (2T)).
-    ?? ??? ??? ??? ?? ??? ????, ?? ???? ? ??? ????.
+    z(a, f) = (x_f - μ) / max(σ, ε), D_a = mean_f [z² + 2·log max(σ, ε)], p ∝ exp(-D_a / (2T)).
+    피셔 점수가 임계값 미만인 약한 특징을 제외하고, 흑백 스케치는 선 특징만 사용한다.
     """
     active_temp = _load_cv_temperature() if temperature is None else float(temperature)
     if active_temp <= 0.0:
-        raise ValueError("temperature? 0?? ?? ???.")
+        raise ValueError("temperature는 0보다 커야 합니다.")
 
     active_profiles = load_profiles() if profiles is None else profiles
     if not active_profiles:
-        raise ValueError("???? ?? ????.")
+        raise ValueError("프로필이 비어 있습니다.")
 
     used = select_features(active_profiles, gray=gray, threshold=fisher_threshold)
     names = list(active_profiles)
