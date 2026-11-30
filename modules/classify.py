@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import math
 import warnings
 from functools import lru_cache
 from pathlib import Path
@@ -405,3 +406,137 @@ def _linear_logits(
         # [0, z]로 쌓으면 softmax(z) = [sigmoid(-z), sigmoid(z)]가 되어 model.predict_proba와 일치한다.
         z = np.column_stack([np.zeros_like(z), z])
     return names, z
+
+
+# #14 온도 보정. 확률 바닥값(log(0) 방지). 모듈 상수로 고정한다(BR1.3).
+CALIB_EPS = 1e-12
+
+
+def _check_temperature(z: np.ndarray, labels: list, T: float) -> int:
+    """`_nll`·`_ece` 공통 검증: T 양의 유한값(BR1.4), n>0·행수 일치(BR1.1·BR3.4). 행 수 n을 돌려준다."""
+    if not (T > 0) or not math.isfinite(T):
+        raise ValueError(f"온도 T는 양의 유한값이어야 합니다: {T}")
+    n = z.shape[0]
+    if n == 0:
+        raise ValueError("빈 입력(n==0)이라 지표를 정의할 수 없습니다.")
+    if n != len(labels):
+        raise ValueError(f"z 행 수({n})와 labels 길이({len(labels)})가 다릅니다.")
+    return n
+
+
+def _softmax2d(z: np.ndarray, T: float) -> np.ndarray:
+    """2차원 로짓 `(n, 이름 수)`의 행별 소프트맥스(온도 T). 행 최댓값을 빼 수치 안정화한다."""
+    scaled = np.asarray(z, dtype=np.float64) / T
+    scaled = scaled - scaled.max(axis=1, keepdims=True)
+    e = np.exp(scaled)
+    return e / e.sum(axis=1, keepdims=True)
+
+
+def _nll(z: np.ndarray, labels: list[str], names: list, T: float) -> float:
+    """온도 T 소프트맥스의 평균 음의 로그우도(NLL). (#14 FR1 / BR1)
+
+    각 행 `softmax(z/T)`의 정답 열 확률에 `-log(p + CALIB_EPS)`를 매겨 평균한다(벡터화).
+    미지 라벨은 정답 확률 0으로 보아 `-log(EPS)`로 발산을 막는다(BR1.2·BR1.3).
+    T·행수 검증은 `_check_temperature`에 위임한다(BR1.1·BR1.4).
+    """
+    z = np.asarray(z, dtype=np.float64)
+    n = _check_temperature(z, labels, T)
+    probs = _softmax2d(z, T)
+    name_to_col = {name: col for col, name in enumerate(names)}
+    cols = np.array([name_to_col.get(lab, -1) for lab in labels])  # 미지 라벨 → -1
+    known = cols >= 0
+    p_true = np.zeros(n, dtype=np.float64)  # 미지 라벨은 정답 확률 0
+    p_true[known] = probs[np.arange(n)[known], cols[known]]
+    return float(np.mean(-np.log(p_true + CALIB_EPS)))
+
+
+def _fit_temperature(z: np.ndarray, labels: list[str], names: list) -> float:
+    """검증 NLL을 최소화하는 온도 T를 91점 격자(0.5~5.0, 0.05 간격)에서 찾는다. (#14 FR2 / BR2)
+
+    `T_i = round(0.5 + 0.05*i, 2)`, `i=0..90`을 정수 인덱스로 생성한다(BR2.1). strict less-than
+    갱신이라 NLL 동률이면 작은 T가 남는다(BR2.2). 선택 T가 격자 끝(0.5·5.0)이면 가장자리 경고(BR2.4).
+    """
+    best_t, best_nll = 0.5, None
+    for i in range(91):
+        t = round(0.5 + 0.05 * i, 2)
+        cur = _nll(z, labels, names, t)
+        if best_nll is None or cur < best_nll:  # strict less-than → 동률 시 작은 T
+            best_nll, best_t = cur, t
+    if best_t in (0.5, 5.0):  # BR2.4: 최적이 탐색 범위 밖일 수 있음
+        warnings.warn(
+            f"최적 T={best_t}가 탐색 범위 가장자리(0.5/5.0)입니다 (#14 BR2.4).", stacklevel=2
+        )
+    return float(best_t)
+
+
+def _ece(
+    z: np.ndarray, labels: list[str], names: list, T: float, n_bins: int = 10
+) -> tuple[float, list[dict]]:
+    """기대 보정 오차(ECE)와 구간별 통계 `(ece, bins)`를 돌려준다(벡터화). (#14 FR3 / BR3)
+
+    행별 `softmax(z/T)`의 신뢰도를 `bin=min(floor(conf*n_bins), n_bins-1)`로 귀속해(conf==1.0은
+    마지막 구간, BR3.2) `ECE=Σ_j (count_j/n)·|mean_conf_j−acc_j|`를 구한다. 빈 구간은 0 기여(BR3.3).
+    `bins`는 `lower/upper/mean_confidence/accuracy/count` dict 10개(count 합=n). 검증은 `_check_temperature`.
+    """
+    z = np.asarray(z, dtype=np.float64)
+    n = _check_temperature(z, labels, T)
+    probs = _softmax2d(z, T)
+    confs = probs.max(axis=1)
+    pred = np.asarray(names, dtype=object)[probs.argmax(axis=1)]
+    hits = (pred == np.asarray(labels, dtype=object)).astype(np.float64)
+    bin_idx = np.minimum(np.floor(confs * n_bins).astype(np.int64), n_bins - 1)
+
+    ece = 0.0
+    bins: list[dict] = []
+    for j in range(n_bins):
+        sel = bin_idx == j
+        count = int(sel.sum())
+        if count == 0:
+            mean_conf = acc = 0.0
+        else:
+            mean_conf = float(confs[sel].mean())
+            acc = float(hits[sel].mean())
+            ece += (count / n) * abs(mean_conf - acc)
+        bins.append(
+            {
+                "lower": j / n_bins,
+                "upper": (j + 1) / n_bins,
+                "mean_confidence": mean_conf,
+                "accuracy": acc,
+                "count": count,
+            }
+        )
+    return float(ece), bins
+
+
+def _save_calibration(**updates) -> None:
+    """보정 파라미터를 `CALIBRATION_PATH`에 넘긴 키만 병합 저장한다. (#14 FR4 / BR4)
+
+    기존 파일을 읽어(없으면 `{}`) `updates` 키만 덮어쓰고 나머지는 보존해 UTF-8로 쓴다(상위 폴더
+    생성, 끝에 줄바꿈 하나: BR4.1·BR4.5). `T_clip`·`T_cv`가 있으면 쓰기 전 `float` 변환 후 양의
+    유한값 검사(BR4.4). 손상 JSON·비-dict·잘못된 온도는 파일을 건드리지 않고 `ValueError`(BR4.2·BR4.4).
+    """
+    for key in ("T_clip", "T_cv"):  # BR4.4: 쓰기 전 온도 키 수치화·검사
+        if key in updates:
+            v = float(updates[key])
+            if not (v > 0) or not math.isfinite(v):
+                raise ValueError(f"{key}는 0보다 크고 유한해야 합니다: {updates[key]!r}")
+            updates[key] = v
+    if CALIBRATION_PATH.exists():
+        try:
+            existing = json.loads(CALIBRATION_PATH.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"기존 calibration.json이 손상돼 덮어쓰지 않습니다: {CALIBRATION_PATH}"
+            ) from exc
+        if not isinstance(existing, dict):
+            raise ValueError(
+                f"기존 calibration.json 최상위가 dict가 아니라 덮어쓰지 않습니다: {CALIBRATION_PATH}"
+            )
+    else:
+        existing = {}
+    existing.update(updates)  # 넘긴 키만 병합, 나머지 기존 키 보존
+    CALIBRATION_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CALIBRATION_PATH.write_text(
+        json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
