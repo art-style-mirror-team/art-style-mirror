@@ -29,7 +29,7 @@
 ### 1.2 데이터셋
 
 - `huggan/wikiart` (Hugging Face): 81,444점, 화가 129명, 장르 11개, 화풍 27개 라벨. **비상업 연구용.**
-- 개발 시작은 화가 24명 축소판(예: `slpkl/wikiart-subsample`)으로 하고, 여유가 있으면 30~50명으로 확장한다.
+- 개발 시작은 화가 23명 축소판(예: `slpkl/wikiart-subsample`, 계획 때는 24명이었으나 Unknown Artist를 빼 23명, PR #58)으로 하고, 여유가 있으면 30~50명으로 확장한다.
 - 화가 소개: Kaggle "Best Artworks of All Time"의 `artists.csv` (CC BY-NC-SA 3.0).
 - 테스트용 그림: 팀원이 직접 그린 그림 10~20장 + 엇갈림 시험 세트(7장 참고).
 - 원본 이미지는 Git에 올리지 않는다. README에 출처와 비상업 조건을 명시한다.
@@ -143,7 +143,7 @@ art-style-mirror/
 ```
 
 - `.gitignore`에 추가: `.venv/`, `__pycache__/`, `.ipynb_checkpoints/`, `data/`(원본 이미지), `samples/disagree/`, `*.pt`, `.env`
-- `artifacts/`의 작은 파일(화가 24명 기준 임베딩 약 6MB)은 커밋해서 팀원이 다시 계산하지 않게 한다. GitHub은 100MB가 넘는 파일을 거부하므로 화가를 늘리면 크기를 다시 확인한다.
+- `artifacts/`의 작은 파일(화가 23명 기준 임베딩 약 14MB, PR #58)은 커밋해서 팀원이 다시 계산하지 않게 한다. GitHub은 100MB가 넘는 파일을 거부하므로 화가를 늘리면 크기를 다시 확인한다.
 
 ---
 
@@ -160,12 +160,14 @@ Top 3는 CLIP 확률과 OpenCV 확률을 보정한 뒤 가중합한 신뢰도 �
 
 ```
 z(a,f)  = (x_f − μ(a,f)) / max(σ(a,f), ε)      ε = 0.01
-D_a     = (1/F) · Σ_f z(a,f)²
+D_a     = (1/F) · Σ_f [ z(a,f)² + 2·log max(σ(a,f), ε) ]
 p_cv(a) = exp(−D_a / 2T) / Σ_j exp(−D_j / 2T)
 ```
 
+- 화가마다 특징이 정규분포 N(μ, σ²)를 따른다고 보고 그 로그 확률을 쓴다(가우시안 나이브 베이즈). `2·log σ` 항이 없으면 특징이 넓게 퍼진(σ가 큰) 화가가 어떤 입력에든 가깝게 나와 1위를 자주 가져간다. 이 항은 #20(PR #81) 리뷰에서 넣기로 했다(2026-11-29). 검증셋 화가 Top-1은 0.213 → 0.260, Top-3는 0.434 → 0.477이었다(특징 9종 기준).
+- T는 `artifacts/calibration.json`의 `T_cv`를 쓰고(#14에서 B가 정함), 파일이 없으면 1이다. T는 순위를 바꾸지 않는다.
 - 스케치는 색 특징을 빼고 선 특징만으로 F를 줄인다.
-- 피셔 점수 = (화가별 평균들의 분산) / (화가 내부 분산의 평균). 낮은 특징은 확률 계산에서 빼고 설명에만 쓴다.
+- 피셔 점수 = (화가별 평균들의 분산) / (화가 내부 분산의 평균). 낮은 특징은 확률 계산에서 빼고 설명에만 쓴다. 임계값은 0.10이고, 지금 빠지는 특징은 `contrast`(0.069) 하나다.
 - CLIP 키워드는 반대 문장쌍(예: "vivid colors" / "muted colors")을 비교하고, 비슷한 표현 여러 개의 평균을 쓴다(프롬프트 앙상블).
 
 ### 6.2 보정하고 합치기
@@ -255,7 +257,7 @@ w는 검증셋에서 0, 0.1, …, 1.0을 대입해 Top-3 정확도가 가장 높
 | --- | --- | --- | --- | --- |
 | 1 | 저장소 생성, 폴더 구조, `.gitignore`, `requirements.txt`, 브랜치 보호 규칙, AGENTS.md·CLAUDE.md·AI-DLC 규칙 파일 | D | 1 | 네 명 모두 clone 후 `pip install` 성공 |
 | 2 | 모듈 인터페이스 스텁(가짜 결과 반환)과 contracts/interfaces.md 작성, AI-DLC Inception 1회 | 전원 | 1 | 4개 모듈 파일이 import 오류 없이 열리고 `app.py`가 돎 |
-| 3 | WikiArt 축소판 로드, 화가 24명 확정, 학습 70% / 검증 15% / 테스트 15% 분할 | A | 2–3 | `meta.csv`의 split 열에 train/val/test |
+| 3 | WikiArt 축소판 로드, 화가 23명 확정, 학습 70% / 검증 15% / 테스트 15% 분할 | A | 2–3 | `meta.csv`의 split 열에 train/val/test |
 | 4 | CLIP 임베딩 사전 계산 스크립트 (Colab GPU) | A | 3–4 | `embeddings.npy` 생성, 행 수 = meta 행 수 |
 | 5 | `embed_image()`·`embed_text()` 구현 | A | 4 | 같은 이미지 두 번 넣으면 유사도 0.99 이상 |
 | 6 | 화가 소개 데이터(`artists.csv`) 결합 | A | 5 | 소개 없는 화가 목록화, 짧은 소개 직접 보충 |
@@ -415,7 +417,7 @@ GitHub의 커밋 히스토리에 개별 커밋과 머지 기록이 모두 남아
 
 AI-DLC는 `/aidlc <프로필>: <본문>` 형태로 시작한다(예: `/aidlc express: #21 compare() 구현...`). 이슈별 예시는 [aidlc-guide.md](aidlc-guide.md) 4장에 있다. 각 역할의 기본 본문은 아래와 같다.
 
-- **A (홍승민)**: "contracts/interfaces.md는 변경 불가. WikiArt 축소판에서 화가 24명을 로드해 70/15/15로 나누고, CLIP 임베딩을 artifacts/에 저장하는 스크립트, embed_image()·embed_text(), 소재·분위기·양식 문장쌍으로 키워드를 뽑는 clip_keywords()를 만든다."
+- **A (홍승민)**: "contracts/interfaces.md는 변경 불가. WikiArt 축소판에서 화가 23명을 로드해 70/15/15로 나누고, CLIP 임베딩을 artifacts/에 저장하는 스크립트, embed_image()·embed_text(), 소재·분위기·양식 문장쌍으로 키워드를 뽑는 clip_keywords()를 만든다."
 - **B (홍예원)**: "contracts/interfaces.md는 변경 불가. CLIP 임베딩으로 kNN·중심점·로지스틱 회귀 판정을 검증셋으로 비교해 predict_clip()을 정하고, 온도 보정과 가중합·가중곱·RRF를 비교하는 fuse()를 만든다. 테스트셋은 최종 평가에서만 쓴다."
 - **C (심현준)**: "contracts/interfaces.md는 변경 불가. preprocess_input(), OpenCV 색 6종·선 5종 extract_features(), 학습셋 기준 화가 프로필, z값 거리를 확률로 바꾸는 predict_cv()를 만들고, 피셔 점수로 약한 특징을 가른다."
 - **D (김현승)**: "contracts/interfaces.md는 변경 불가. 1·2위를 대조하는 compare(), 1·2위 차이·엔트로피·JSD·데이터셋 유사도로 등급을 매기는 assess_confidence(), 해석 문장, 레이더 차트, Gradio 화면을 만든다. 다른 모듈은 스텁으로 대체해 먼저 돌린다."
