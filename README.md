@@ -49,11 +49,26 @@ ruff format .
 ruff check --fix .
 ```
 
+## 변형 안정성
+
+같은 그림을 조금 바꿔도 1위 화가가 유지되는지 봅니다. 검증셋 1,035장에 변형 5종(밝기 ±10%, 5도 회전, 가장자리 5% 자르기, JPEG 품질 50 재압축)을 적용하고, 원본과 같은 1위가 나온 비율입니다.
+
+| 방식 | 밝기 +10% | 밝기 −10% | 회전 5도 | 가장자리 자르기 | JPEG 재압축 |
+| --- | --- | --- | --- | --- | --- |
+| CLIP | 0.95 | 0.95 | 0.85 | 0.85 | 0.86 |
+| OpenCV | 0.75 | 0.71 | 0.70 | 0.72 | 0.84 |
+| 합친 결과 | 0.95 | 0.95 | 0.85 | 0.85 | 0.86 |
+
+- OpenCV 관점은 색과 선을 수치로 직접 재기 때문에 밝기·회전에 더 민감합니다.
+- 학습셋과 거의 같은 검증셋 작품 26장을 빼도 모든 칸에서 차이는 0.005 이내입니다.
+- 합친 결과는 보정 전 기본값(CLIP 0.8, 온도 1.0)의 **임시 수치**입니다. 온도 보정과 가중치가 정해지면 다시 측정해 갱신합니다.
+- 다시 측정하려면 `python scripts/fetch_images.py --split val`로 검증셋 이미지를 받은 뒤 `python scripts/measure_stability.py`를 실행합니다.
+
 ## 팀원
 
 | 역할 | 이름 | GitHub | 맡는 일 |
 | --- | --- | --- | --- |
-| A — 데이터·CLIP | 홍승민 | | 데이터 분할, CLIP 임베딩, 키워드 설명 |
+| A — 데이터·CLIP | 홍승민 | [@seungminh240512-create](https://github.com/seungminh240512-create) | 데이터 분할, CLIP 임베딩, 키워드 설명, 변형 안정성 |
 | B — 판정·융합 | 홍예원 | [@dpdnjsh](https://github.com/dpdnjsh) | 입력 유형 판별, 판정 비교, 온도 보정, 두 관점 합치기 |
 | C — 색·선 분석 | 심현준 | | 입력 전처리, 색·선 특징, 화가 프로필 |
 | D — 신뢰도·UI·통합 | 김현승 | [@KimHyeonSeung1213](https://github.com/KimHyeonSeung1213) | 신뢰 등급, 설명·레이더 차트, Gradio 화면, 통합 |
@@ -65,10 +80,11 @@ ruff check --fix .
 | 데이터 | 출처 | 조건 |
 | --- | --- | --- |
 | WikiArt (명화 81,444점, 화가 129명) | [huggan/wikiart](https://huggingface.co/datasets/huggan/wikiart) (Hugging Face) | **비상업 연구용** |
-| WikiArt 축소판 (화가 24명) | `slpkl/wikiart-subsample` 등 (Hugging Face) | 원본 WikiArt 조건을 따름 |
+| WikiArt 축소판 (화가 23명) | `slpkl/wikiart-subsample` 등 (Hugging Face) | 원본 WikiArt 조건을 따름 |
 | 화가 소개 | Kaggle "Best Artworks of All Time"의 `artists.csv` | **CC BY-NC-SA 3.0** (비상업, 저작자 표시, 동일 조건 변경 허락) |
 
 - 이 프로젝트와 결과물은 **비상업 학습·연구 목적**으로만 사용합니다.
 - 원본 이미지는 저장소에 포함하지 않습니다. 실행에 필요한 임베딩·프로필 같은 작은 파생 파일만 `artifacts/`에 둡니다.
 - 결과는 픽셀 수치 기반의 통계적 해석이며 미술사적 평가가 아닙니다.
+- 화가 소개(`artifacts/artists_info.csv`)는 23명 중 11명은 위 Kaggle 자료를 바탕으로, 12명은 직접 조사해 정리했고 모두 한국어로 다시 썼습니다. 이 파일도 Kaggle 자료와 같은 조건(비상업, 저작자 표시, 동일 조건 변경 허락)을 따릅니다.
 - 코드는 [MIT License](LICENSE)를 따릅니다. 데이터에는 위의 각 조건이 따로 적용됩니다.
