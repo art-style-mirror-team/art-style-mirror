@@ -1,7 +1,7 @@
 # A 데이터·CLIP — 작업 노트
 
 - 담당: A · `modules/data.py`, `scripts/build_index.py`
-- 기준: main `89d3f8a`, 2026-11-28
+- 기준: main `82f9143`, 2026-11-30
 - 이 노트는 다른 역할과 맞춘 결정과 A 작업에 영향을 주는 변경을 모은 것이다. 규칙은 `AGENTS.md`, 함수 형식은 `contracts/interfaces.md`, 일정은 `docs/plan.md`가 기준이며, 이 노트와 다르면 그쪽을 따른다.
 
 ## 지금 상태
@@ -11,7 +11,9 @@
 | #3 분할, #4 임베딩, #5 `embed_image()`·`embed_text()` | #58 | 머지됨(`b3664ef`, 2026-11-27, A가 머지). #3·#4·#5 닫힘 |
 | #6 화가 소개 | #67 | 머지됨 |
 | #7 `clip_keywords()` | #66 | 머지됨(2026-11-27) |
-| #3 중복 목록 | #75 | 리뷰 대기(CI·승인 후 머지) |
+| #3 중복 목록 | #75 | 머지됨(`57b241d`, 2026-11-29). `artifacts/near_duplicates.csv` 26장 |
+| #27 변형 안정성 | #83 | 측정 스크립트 머지됨(`00d09db`, 2026-11-30, `Refs #27`). 보정(#14·#15) 뒤 다시 재고 닫는다 |
+| #30 README (A 몫) | #84 | 머지됨(`82f9143`, 2026-11-30, D 승인, `Refs #30`). 변형 안정성 절, A 정보, 23명 정정, 화가 소개 출처 |
 
 - **PR #58 결과** (본문·D 확인 기준): 화가 23명(Unknown Artist 제외) × 300점 = 6,900점, 화가별 층화 70/15/15(train 4,830 / val 1,035 / test 1,035), 시드 42. 모델 `openai/clip-vit-base-patch32`. `artifacts/`의 `embeddings.npy`·`meta.csv`·`clip_model.txt`가 main에 있어 pull만 하면 실제 색인을 쓴다. 원본 이미지는 커밋하지 않았다. 파일이 없는 환경(CI 등)에서는 `load_index()`가 가짜 색인을 돌려주고 `meta.attrs["fake"]`가 True다. 정확도 평가 전에 이 값이 False인지 확인한다.
 - **#6 결과** (PR #67): `artifacts/artists_info.csv`에 화가 23명의 생몰년·국적·소개·출처가 있고, `data.load_artist_info()`가 읽는다. 파일이 없으면 빈 dict를 돌려준다. Kaggle 데이터(CC BY-NC-SA 3.0)로 11명, 직접 정리한 12명이다. 계약 반영은 PR #72(D)에서 한다.
@@ -58,15 +60,16 @@
 
 ## 남은 일
 
-- #75 머지 확인
-- #27 변형 안정성: B·C 모듈이 실제로 구현된 뒤 진행한다.
-- #30 README: Kaggle 출처 표기(CC BY-NC-SA 3.0)를 포함한다.
+- #27: B의 #14·#15(`calibration.json`)가 머지되면 `python scripts/measure_stability.py`를 다시 돌려 README 표의 "합친 결과" 임시 수치를 바꾸고 #27을 닫는다.
+  - D 확인(PR #84 리뷰, 검증셋 무작위 100장): CLIP 0.96·0.98·0.89·0.87·0.87, OpenCV 0.76·0.68·0.75·0.72·0.85로 README 표와 같은 범위였다.
+  - 5도 회전·가장자리 5% 자르기에도 약 15%는 1위가 바뀐다. README 한계 절에 "촬영 각도·자르기에 따라 1위가 바뀔 수 있다"를 이 수치와 함께 적는다(B·C와 함께 쓰는 절).
+- #30: A 몫은 PR #84로 끝났다. 정확도표·ECE·한계 절은 B·C와 맞춰 올린다.
 - 선택: `clip_keywords` 후속 개선(k가 10을 넘을 때 최대 10개만 돌려주는 점을 docstring에 적기, 기준 통계를 축과 함께 캐시, 소용돌이 문장 쌍 추가)
 
 ## 해야 할 설정
 
 - 이슈 #1 확인: `pytest -q`(main `8160218` 기준 48 passed, 2 skipped)와 `python app.py` 실행 결과를 이슈 #1에 댓글로 남긴다.
-- `README.md` 팀원 표의 A 줄에 GitHub 아이디를 채우는 PR을 올린다.
+- (완료, PR #84) `README.md` 팀원 표의 A 줄에 GitHub 아이디를 채웠다.
 - AI-DLC: `aidlc config --pin 2.11.4`, `aidlc doctor` (`docs/aidlc-guide.md`).
 - AI-DLC를 쓰면 `intents.json`에 자기 intent 항목만 같은 PR로 커밋한다(D 결정, 2026-11-27, `docs/aidlc-guide.md` 4.3·6장). 충돌하면 양쪽 항목을 모두 남긴다.
 
