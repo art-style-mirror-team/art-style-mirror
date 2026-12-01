@@ -2,7 +2,7 @@
 
 contracts/interfaces.md와 똑같은 모양의 결과를 돌려준다.
 지표(1·2위 차이, 정규화 엔트로피, JSD)는 plan.md 6.3 식대로 계산하고,
-등급 경계값만 임시값을 쓴다(#24에서 검증셋으로 확정).
+등급은 1·2위 차이와 데이터셋 유사도로 정한다(경계값은 #24에서 검증셋으로 확정).
 해석 문장(#22)은 입력 유형 × 등급 9칸 문구표(LEVEL_TEXT)를 쓰고, 흑백(gray)이면 색을 말하지 않으며,
 CLIP 키워드는 점수 없이 문장으로 보여준다. 조사는 _josa()가 받침을 보고 고른다.
 """
@@ -21,9 +21,12 @@ from scipy.spatial.distance import jensenshannon
 EPS = 0.01
 GAP_TOL = 1e-9  # compare(): |z| 차이가 이보다 작으면 1·2위 어느 쪽에도 넣지 않는다(부동소수 잡음)
 
-# 임시 등급 경계값 — #24에서 "높음 등급 정확도 80% 이상"이 되도록 검증셋으로 다시 정한다.
-HIGH_MARGIN, HIGH_JSD_MAX, HIGH_SIM_MIN = 0.15, 0.30, 0.75
-LOW_MARGIN, LOW_JSD_MIN, LOW_SIM_MAX = 0.05, 0.50, 0.50
+# 등급 경계값 (#24, scripts/calibrate_confidence.py로 검증셋 1,009장(중복 제외)에서 정함,
+# calibration.json: T_clip 0.8, T_cv 0.3125, 가중합 w 0.8).
+# 높음: 1·2위 차이 0.50 이상 → 검증셋의 68%, 정답률 95.3%. 낮음: 0.15 미만 → 10%, 정답률 29.8%.
+# 유사도 경계는 검증셋이 모두 명화라(1% 분위수 0.78) 정할 수 없어 데이터셋 밖 입력을 거르는 값으로 둔다.
+HIGH_MARGIN, HIGH_SIM_MIN = 0.50, 0.75
+LOW_MARGIN, LOW_SIM_MAX = 0.15, 0.50
 
 FEATURE_KO = {
     "brightness": "밝기",
@@ -108,9 +111,12 @@ def assess_confidence(p_fused, p_clip: dict, p_cv: dict, max_sim: float) -> dict
     jsd = _jsd(p_clip, p_cv)
     max_sim = float(max_sim)
 
-    if (margin < LOW_MARGIN and jsd > LOW_JSD_MIN) or max_sim < LOW_SIM_MAX:
+    # 등급은 1·2위 차이와 데이터셋 유사도로 정한다(#24). JSD는 계산해 돌려주지만 등급에는 쓰지 않는다.
+    # 검증셋에서 OpenCV가 약해 두 관점이 거의 늘 엇갈렸고(JSD 중간값 약 0.64), 같은 1·2위 차이 안에서는
+    # JSD가 커도 정답률이 낮아지지 않았다.
+    if margin < LOW_MARGIN or max_sim < LOW_SIM_MAX:
         level = "낮음"
-    elif margin >= HIGH_MARGIN and jsd <= HIGH_JSD_MAX and max_sim >= HIGH_SIM_MIN:
+    elif margin >= HIGH_MARGIN and max_sim >= HIGH_SIM_MIN:
         level = "높음"
     else:
         level = "보통"
