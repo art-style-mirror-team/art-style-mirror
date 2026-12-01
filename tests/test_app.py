@@ -273,3 +273,28 @@ def test_warm_up_failure_is_logged_not_raised(monkeypatch, caplog):
     with caplog.at_level("ERROR", logger="app"):
         app._warm_up()  # 예외가 밖으로 나오지 않아야 한다
     assert "미리 불러오지 못했습니다" in caplog.text
+
+
+def test_analyze_view_saves_disagreement(upload_dir, tmp_path, monkeypatch):
+    """G 화면 경로(analyze_view)도 엇갈린 결과를 저장한다(#25)."""
+    from modules import explain
+
+    saved = []
+    monkeypatch.setattr(explain, "save_disagreement", lambda img, result: saved.append(result))
+    path = _png(upload_dir / "photo.png")
+    out = list(app.analyze_view(_evt({"path": str(path)})))
+    assert out[-1]["phase"] == "result"
+    assert len(saved) == 1 and "confidence" in saved[0]
+
+
+def test_analyze_view_result_survives_save_failure(upload_dir, monkeypatch):
+    """저장 위치를 쓸 수 없어도 결과 화면은 그대로 나온다."""
+    from modules import explain
+
+    blocker = upload_dir.parent / "blocker"
+    blocker.write_text("x")
+    monkeypatch.setattr(explain, "DISAGREE_DIR", blocker / "d")
+    monkeypatch.setattr(explain, "is_disagreement", lambda result: True)
+    path = _png(upload_dir / "photo.png")
+    out = list(app.analyze_view(_evt({"path": str(path)})))
+    assert out[-1]["phase"] == "result"
