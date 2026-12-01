@@ -127,6 +127,8 @@ def run(img: np.ndarray | None):
     if img is None:
         raise gr.Error("이미지를 먼저 올려 주세요.")
     result = analyze(img)
+    # 크게 엇갈린 결과는 samples/disagree/에 남긴다(#25). 실패해도 화면 결과에는 영향이 없다.
+    explain.save_disagreement(img, result)
     text, fig = explain.render_card(result)
     detail = {
         "input_type": result["input_type"],

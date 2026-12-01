@@ -797,3 +797,74 @@ def test_level_uses_dataset_similarity(max_sim, expected):
 def test_thresholds_are_ordered():
     assert 0 < explain.LOW_MARGIN < explain.HIGH_MARGIN < 1
     assert 0 < explain.LOW_SIM_MAX < explain.HIGH_SIM_MIN < 1
+
+
+# --- 엇갈림 사례 자동 저장 (#25) -----------------------------------------------------
+
+
+def _disagree_result(level: str = "보통", jsd: float = 0.2) -> dict:
+    r = _card_result(level=level, clip_first=GOGH, cv_first=MONET)
+    r["confidence"] = {**r["confidence"], "level": level, "jsd": jsd}
+    r["top3"] = [(a, np.float64(p)) for a, p in r["top3"]]  # numpy 수도 JSON으로 써져야 한다
+    return r
+
+
+IMG = np.full((600, 400, 3), 120, dtype=np.uint8)
+
+
+@pytest.mark.parametrize(
+    ("level", "jsd", "expected"),
+    [
+        ("보통", 0.2, False),
+        ("높음", explain.DISAGREE_JSD - 0.01, False),
+        ("높음", explain.DISAGREE_JSD, True),
+        ("낮음", 0.1, True),
+    ],
+)
+def test_is_disagreement(level, jsd, expected):
+    assert explain.is_disagreement(_disagree_result(level, jsd)) is expected
+
+
+def test_save_disagreement_writes_image_and_json(tmp_path):
+    import json
+
+    path = explain.save_disagreement(IMG, _disagree_result("낮음"), out_dir=tmp_path)
+    assert path is not None and path.suffix == ".json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["reason"] == "낮음"
+    assert record["top3"][0] == [GOGH, 0.52]
+    assert record["p_clip_top"][0][0] == GOGH and record["p_cv_top"][0][0] == MONET
+    assert record["similar"] == [{"id": 101, "artist": GOGH, "score": 0.83}]
+    assert "path" not in json.dumps(record)  # 명화 파일 경로는 남기지 않는다
+    jpg = path.with_suffix(".jpg")
+    from PIL import Image
+
+    with Image.open(jpg) as im:
+        assert max(im.size) == explain.DISAGREE_IMAGE_SIDE
+    assert "-low-Vincent-van-Gogh-Claude-Monet" in path.stem
+
+
+def test_save_disagreement_skips_agreeing_result(tmp_path):
+    assert explain.save_disagreement(IMG, _disagree_result("보통", 0.2), out_dir=tmp_path) is None
+    assert not any(tmp_path.iterdir())
+
+
+def test_save_disagreement_can_be_turned_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASM_SAVE_DISAGREE", "0")
+    assert explain.save_disagreement(IMG, _disagree_result("낮음"), out_dir=tmp_path) is None
+
+
+def test_save_disagreement_failure_does_not_raise(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")  # 같은 이름의 파일이 있어 폴더를 만들 수 없다
+    assert explain.save_disagreement(IMG, _disagree_result("낮음"), out_dir=blocker) is None
+
+
+def test_run_saves_disagreement_to_configured_dir(monkeypatch, tmp_path):
+    """app.run()이 엇갈린 결과를 저장한다(conftest가 저장 위치를 임시 폴더로 바꾼다)."""
+    import app
+
+    monkeypatch.setattr(explain, "DISAGREE_DIR", tmp_path / "d")
+    monkeypatch.setattr(app, "analyze", lambda img: _disagree_result("낮음"))
+    app.run(IMG)
+    assert len(list((tmp_path / "d").glob("*.json"))) == 1
