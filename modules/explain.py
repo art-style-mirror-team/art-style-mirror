@@ -9,16 +9,32 @@ CLIP 키워드는 점수 없이 문장으로 보여준다. 조사는 _josa()가 
 
 from __future__ import annotations
 
+import json
+import logging
 import math
 import numbers
+import os
+import re
+from datetime import datetime
 from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 from matplotlib import font_manager
 from matplotlib.figure import Figure
+from PIL import Image
 from scipy.spatial.distance import jensenshannon
 
+logger = logging.getLogger(__name__)
+
 EPS = 0.01
+
+# 엇갈림 사례 자동 저장 (#25, plan.md 6.3). 등급 "낮음"이거나 두 관점 차이(JSD)가 이 값 이상이면
+# 그림과 결과를 samples/disagree/에 남긴다(.gitignore에 있어 커밋되지 않는다). 검증셋에서 JSD 0.85
+# 이상은 상위 약 7%였다. 환경변수 ASM_SAVE_DISAGREE=0이면 저장하지 않는다.
+DISAGREE_DIR = Path(__file__).resolve().parent.parent / "samples" / "disagree"
+DISAGREE_JSD = 0.85
+DISAGREE_IMAGE_SIDE = 512
 GAP_TOL = 1e-9  # compare(): |z| 차이가 이보다 작으면 1·2위 어느 쪽에도 넣지 않는다(부동소수 잡음)
 
 # 등급 경계값 (#24, scripts/calibrate_confidence.py로 검증셋 1,009장(중복 제외)에서 정함,
@@ -305,3 +321,77 @@ def render_card(result: dict) -> tuple[str, Figure]:
     )
     lines.append(f"\n> {DISCLAIMER}")
     return "\n".join(lines), _radar(result["features"], result["top1_profile"], top1)
+
+
+# --- 엇갈림 사례 자동 저장 (#25) ---------------------------------------------------------
+
+
+def is_disagreement(result: dict) -> bool:
+    """크게 엇갈린 결과인지. 등급 "낮음"이거나 두 관점 차이(JSD)가 DISAGREE_JSD 이상이면 참."""
+    conf = result.get("confidence", {})
+    return conf.get("level") == "낮음" or float(conf.get("jsd", 0.0)) >= DISAGREE_JSD
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^0-9A-Za-z]+", "-", str(text)).strip("-")[:30] or "x"
+
+
+def _jsonable(value):
+    """result 안의 numpy 수·튜플을 JSON으로 쓸 수 있게 바꾼다."""
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, (np.floating, np.integer)):
+        return value.item()
+    if isinstance(value, np.bool_):
+        return bool(value)
+    return value
+
+
+def save_disagreement(img: np.ndarray, result: dict, out_dir: Path | None = None) -> Path | None:
+    """엇갈린 결과면 입력 그림(긴 변 512px JPEG)과 두 관점의 결과(JSON)를 저장하고 JSON 경로를 돌려준다.
+
+    엇갈리지 않았거나, ASM_SAVE_DISAGREE=0이거나, 저장에 실패하면 None. 저장 실패는 경고만 남기고
+    화면 결과에는 영향을 주지 않는다. 파일 이름: 날짜시각-등급-CLIP1위-OpenCV1위.
+    """
+    if os.environ.get("ASM_SAVE_DISAGREE", "1") == "0" or not is_disagreement(result):
+        return None
+    target = DISAGREE_DIR if out_dir is None else Path(out_dir)
+    conf = result.get("confidence", {})
+    clip_first = result["p_clip_top"][0][0] if result.get("p_clip_top") else "none"
+    cv_first = result["p_cv_top"][0][0] if result.get("p_cv_top") else "none"
+    level = {"높음": "high", "보통": "mid", "낮음": "low"}.get(conf.get("level"), "na")
+    stem = f"{datetime.now():%Y%m%d-%H%M%S-%f}-{level}-{_slug(clip_first)}-{_slug(cv_first)}"
+    record = {
+        "saved_at": datetime.now().isoformat(timespec="seconds"),
+        "reason": "낮음" if conf.get("level") == "낮음" else f"JSD ≥ {DISAGREE_JSD}",
+        **{
+            k: _jsonable(result.get(k))
+            for k in (
+                "input_type",
+                "gray",
+                "top3",
+                "p_clip_top",
+                "p_cv_top",
+                "styles_top3",
+                "confidence",
+                "keywords",
+            )
+        },
+        "similar": [
+            {k: _jsonable(w.get(k)) for k in ("id", "artist", "score")}
+            for w in result.get("similar", [])
+        ],
+    }
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        pic = Image.fromarray(np.asarray(img, dtype=np.uint8)).convert("RGB")
+        pic.thumbnail((DISAGREE_IMAGE_SIDE, DISAGREE_IMAGE_SIDE))
+        pic.save(target / f"{stem}.jpg", quality=90)
+        path = target / f"{stem}.json"
+        path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+    except (OSError, ValueError) as e:
+        logger.warning("엇갈림 사례를 저장하지 못했습니다: %s", e)
+        return None
