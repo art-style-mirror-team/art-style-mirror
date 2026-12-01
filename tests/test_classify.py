@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 
 import numpy as np
@@ -763,3 +764,169 @@ def test_load_linear_warns_on_sklearn_version_mismatch(tmp_path, monkeypatch):
         loaded = classify._load_linear(path)
     assert loaded["artist"] is not None  # 경고가 나도 로드는 성공한다
     classify._load_linear.cache_clear()
+
+
+# --- #14 온도 보정 (_nll · _fit_temperature · _ece · _save_calibration) -----------------
+# 순수 수치 함수라 모델 로드가 없다. _save_calibration은 tmp_path로 CALIBRATION_PATH를
+# monkeypatch해 실제 artifacts/calibration.json을 건드리지 않는다.
+
+CALIB_FUNCS = [classify._nll, classify._ece]  # (z, labels, names, T) 동일 시그니처
+
+
+# FR1 / BR1.1~BR1.3 — T=1 손계산 NLL(softmax=[0.75,0.25]) 일치, 미지 라벨은 -log(EPS)(발산 안 함)
+def test_nll_hand_calculation_and_unknown_label_floor():
+    z = np.array([[np.log(3.0), 0.0], [np.log(3.0), 0.0]])
+    expected = (-np.log(0.75) - np.log(0.25)) / 2
+    assert classify._nll(z, ["A", "B"], ["A", "B"], 1.0) == pytest.approx(expected, abs=1e-9)
+    floored = classify._nll(np.array([[0.0, 0.0]]), ["Z"], ["A", "B"], 1.0)
+    assert floored == pytest.approx(-np.log(classify.CALIB_EPS), abs=1e-6)
+
+
+# BR1.4 — T<=0·비유한 → ValueError 조기 실패(_nll·_ece 공통)
+@pytest.mark.parametrize("func", CALIB_FUNCS)
+@pytest.mark.parametrize("bad_t", [0.0, -1.0, np.inf, -np.inf, np.nan])
+def test_calib_rejects_non_positive_or_nonfinite_temperature(func, bad_t):
+    with pytest.raises(ValueError):
+        func(np.zeros((2, 2)), ["A", "B"], ["A", "B"], bad_t)
+
+
+# BR1.1·BR3.4 — n==0·행수 불일치 → ValueError(_nll·_ece 공통)
+@pytest.mark.parametrize("func", CALIB_FUNCS)
+def test_calib_rejects_empty_and_length_mismatch(func):
+    with pytest.raises(ValueError):
+        func(np.zeros((0, 2)), [], ["A", "B"], 1.0)
+    with pytest.raises(ValueError):
+        func(np.zeros((2, 2)), ["A"], ["A", "B"], 1.0)
+
+
+# FR2.1·FR2.3 / BR2.1 — 반환 T가 격자 안·[0.5,5.0]이고 격자 최소 NLL이다
+def test_fit_temperature_returns_grid_minimum_in_range():
+    names = ["A", "B", "C"]
+    z = np.random.default_rng(0).normal(size=(30, 3))
+    labels = [names[i % 3] for i in range(30)]
+    with pytest.warns(UserWarning, match="가장자리"):
+        t = classify._fit_temperature(z, labels, names)
+    grid = [round(0.5 + 0.05 * i, 2) for i in range(91)]
+    assert 0.5 <= t <= 5.0 and t in grid
+    nlls = [classify._nll(z, labels, names, g) for g in grid]
+    assert classify._nll(z, labels, names, t) == pytest.approx(min(nlls), abs=1e-12)
+
+
+# FR2 / BR2.1 — 과신 입력(절반만 정답)은 T>1로 완화돼 NLL이 준다
+def test_fit_temperature_softens_overconfident_logits():
+    names = ["A", "B"]
+    z = np.tile([5.0, 0.0], (10, 1))  # 전부 A로 과신
+    labels = ["A"] * 5 + ["B"] * 5  # 실제로는 절반만 A
+    with pytest.warns(UserWarning, match="가장자리"):
+        t = classify._fit_temperature(z, labels, names)
+    assert t > 1.0
+    assert classify._nll(z, labels, names, t) <= classify._nll(z, labels, names, 1.0)
+
+
+# FR2.2 / BR2.2 — NLL 동률(균등 로짓)이면 가장 작은 T(0.5), 격자 끝이라 경고 허용
+def test_fit_temperature_tie_returns_smallest_t():
+    names = ["A", "B", "C"]
+    z = np.zeros((5, 3))  # 균등 softmax → 전 격자 동률
+    labels = [names[i % 3] for i in range(5)]
+    with pytest.warns(UserWarning, match="가장자리"):
+        t = classify._fit_temperature(z, labels, names)
+    assert t == 0.5
+
+
+# FR2.1 / BR2.4 — 과신 입력의 최적 T가 격자 끝(5.0)이면 가장자리 경고를 낸다
+def test_fit_temperature_warns_at_grid_edge():
+    names = ["A", "B"]
+    z = np.tile([50.0, 0.0], (10, 1))  # 극단 과신 → 최적 T=5.0
+    labels = ["A"] * 5 + ["B"] * 5
+    with pytest.warns(UserWarning, match="가장자리"):
+        t = classify._fit_temperature(z, labels, names)
+    assert t == 5.0  # 경고와 무관하게 값은 그대로 반환
+
+
+# FR3 / BR3.1·BR3.3 — 완전 보정(신뢰도=정확도)된 입력은 ECE≈0
+def test_ece_near_zero_for_perfectly_calibrated():
+    logit = np.log(0.95 / 0.05)  # softmax=[0.95,0.05] → conf 0.95, 전부 마지막 구간
+    z = np.tile([logit, 0.0], (20, 1))
+    labels = ["A"] * 19 + ["B"] * 1  # 정확도 19/20 = 0.95 = 평균 신뢰도
+    ece, bins = classify._ece(z, labels, ["A", "B"], 1.0)
+    assert ece == pytest.approx(0.0, abs=1e-9)
+    assert bins[9]["count"] == 20
+    assert bins[9]["mean_confidence"] == pytest.approx(0.95, abs=1e-9)
+    assert bins[9]["accuracy"] == pytest.approx(0.95, abs=1e-9)
+
+
+# FR3.2 / BR3.2 — conf==1.0은 마지막(10번째) 구간에 들어간다
+def test_ece_confidence_one_goes_to_last_bin():
+    z = np.array([[0.0, -np.inf]])  # softmax=[1.0,0.0] → conf 정확히 1.0
+    ece, bins = classify._ece(z, ["A"], ["A", "B"], 1.0)
+    assert bins[9]["count"] == 1
+    assert bins[9]["mean_confidence"] == pytest.approx(1.0)
+    assert bins[9]["accuracy"] == pytest.approx(1.0)
+    assert ece == pytest.approx(0.0)  # conf 1.0 = 정확도 1.0
+
+
+# FR3.1·FR3.3 / BR3.1·BR3.3 — 구간 10개, count 합 = n, BinStat 키 형식
+def test_ece_bin_structure_and_count_sum():
+    names = ["A", "B", "C"]
+    z = np.random.default_rng(1).normal(size=(50, 3))
+    labels = [names[i % 3] for i in range(50)]
+    ece, bins = classify._ece(z, labels, names, 1.3)
+    assert len(bins) == 10
+    assert sum(b["count"] for b in bins) == 50
+    assert all(set(b) == {"lower", "upper", "mean_confidence", "accuracy", "count"} for b in bins)
+    assert bins[0]["lower"] == pytest.approx(0.0) and bins[0]["upper"] == pytest.approx(0.1)
+    assert 0.0 <= ece <= 1.0
+
+
+# FR4.1 / BR4.1 — 기존 키(w·method)를 보존하며 T_clip만 갱신한다
+def test_save_calibration_preserves_other_keys(tmp_path, monkeypatch):
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps({"w": 0.8, "method": "x"}), encoding="utf-8")
+    monkeypatch.setattr(classify, "CALIBRATION_PATH", path)
+    classify._save_calibration(T_clip=1.7)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"w": 0.8, "method": "x", "T_clip": 1.7}
+
+
+# FR4.1·FR4.3 / BR4.1 — 파일(상위 폴더 포함)이 없으면 만들고, 넘긴 키만 쓴다
+def test_save_calibration_creates_file_when_missing(tmp_path, monkeypatch):
+    path = tmp_path / "nested" / "calibration.json"
+    monkeypatch.setattr(classify, "CALIBRATION_PATH", path)
+    classify._save_calibration(T_clip=2.0)
+    assert path.exists()
+    assert json.loads(path.read_text(encoding="utf-8")) == {"T_clip": 2.0}
+
+
+# FR4.1 / BR4.2 — 손상 JSON·비-dict는 덮어쓰지 않고 ValueError
+def test_save_calibration_corrupt_or_non_dict_raises(tmp_path, monkeypatch):
+    path = tmp_path / "calibration.json"
+    monkeypatch.setattr(classify, "CALIBRATION_PATH", path)
+    path.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        classify._save_calibration(T_clip=1.0)
+    assert path.read_text(encoding="utf-8") == "{not valid json"  # 덮어쓰지 않았다
+    path.write_text("[1, 2, 3]", encoding="utf-8")  # 파싱되나 최상위가 dict 아님
+    with pytest.raises(ValueError):
+        classify._save_calibration(T_clip=1.0)
+    assert path.read_text(encoding="utf-8") == "[1, 2, 3]"
+
+
+# BR4.4 — 0 이하·비유한 T_clip/T_cv는 ValueError, 파일을 건드리지 않는다
+@pytest.mark.parametrize("bad_t", [0.0, -1.0, float("inf"), float("nan")])
+def test_save_calibration_rejects_invalid_temperature(tmp_path, monkeypatch, bad_t):
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps({"w": 0.8}), encoding="utf-8")
+    monkeypatch.setattr(classify, "CALIBRATION_PATH", path)
+    with pytest.raises(ValueError):
+        classify._save_calibration(T_clip=bad_t)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"w": 0.8}  # 미변경
+    with pytest.raises(ValueError):  # T_cv도 같은 검사
+        classify._save_calibration(T_cv=bad_t)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"w": 0.8}
+
+
+# BR4.5 — 저장한 JSON 파일 끝에 줄바꿈 하나를 둔다
+def test_save_calibration_file_ends_with_newline(tmp_path, monkeypatch):
+    path = tmp_path / "calibration.json"
+    monkeypatch.setattr(classify, "CALIBRATION_PATH", path)
+    classify._save_calibration(T_clip=1.4)
+    assert path.read_text(encoding="utf-8").endswith("\n")
