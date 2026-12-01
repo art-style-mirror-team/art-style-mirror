@@ -70,7 +70,7 @@ ruff check --fix .
 | --- | --- | --- | --- |
 | A — 데이터·CLIP | 홍승민 | [@seungminh240512-create](https://github.com/seungminh240512-create) | 데이터 분할, CLIP 임베딩, 키워드 설명, 변형 안정성 |
 | B — 판정·융합 | 홍예원 | [@dpdnjsh](https://github.com/dpdnjsh) | 입력 유형 판별, 판정 비교, 온도 보정, 두 관점 합치기 |
-| C — 색·선 분석 | 심현준 | | 입력 전처리, 색·선 특징, 화가 프로필 |
+| C — 색·선 분석 | 심현준 | [@shj0228](https://github.com/shj0228) | 입력 전처리, 색·선 특징, 화가 프로필 |
 | D — 신뢰도·UI·통합 | 김현승 | [@KimHyeonSeung1213](https://github.com/KimHyeonSeung1213) | 신뢰 등급, 설명·레이더 차트, Gradio 화면, 통합 |
 
 > 각자 첫 PR로 자기 줄에 GitHub 아이디를 채웁니다.
