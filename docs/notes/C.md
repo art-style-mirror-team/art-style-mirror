@@ -82,7 +82,7 @@
 - **`intents.json`은 자기 PR에는 자기 intent 항목만 커밋한다** (D 결정, 2026-11-27, `docs/aidlc-guide.md` 4.3·6장). 다른 사람 항목이 바뀌어 있으면 `git add -p`로 빼고, 충돌하면 양쪽 항목을 모두 남긴다.
   - main에 있는 C의 폴더 `issue-17`·`issue-18`(PR #43·#44)은 목록에 항목이 없다. 두 폴더에는 설계 문서 한 장씩만 있고 이름도 도구 형식(`YYMMDD-<slug>`)이 아니어서, AI-DLC 도구로 만든 intent가 아닐 수 있다. C의 PC `intents.json`에 이 두 항목이 있는지 확인해, 있으면 그 파일만 바꾸는 `chore` PR로 올리고 없으면 PR #44 댓글로 알린다.
   - #19부터 AI-DLC를 쓰면 도구가 만든 폴더(`aidlc/spaces/default/intents/<YYMMDD-slug>/`)와 그 항목을 PR에 같이 넣는다.
-- `README.md` 팀원 표의 C 줄에 GitHub 아이디(@shj0228)를 채우는 PR을 올린다.
+- (완료, 2026-12-01) `README.md` 팀원 표의 C 줄에 GitHub 아이디(@shj0228)를 D가 채웠다.
 
 ## 리뷰
 
