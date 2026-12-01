@@ -302,6 +302,8 @@ def analyze_view(evt: gr.EventData) -> Iterator[dict]:
                 result = done.value
                 break
             yield {"phase": "loading", "step": STEP_NAMES.index(name)}
+        # 크게 엇갈린 결과는 samples/disagree/에 남긴다(#25). 실패해도 화면 결과에는 영향이 없다.
+        explain.save_disagreement(img, result)
         try:
             works = _compare_works(ctx["emb"], result)
         except Exception:
