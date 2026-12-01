@@ -1,0 +1,1 @@
+"#14 온도 보정. classify.py에 _nll, _fit_temperature(T 0.5~5.0, 0.05 간격, 검증셋 NLL 최소), _ece(10구간, 구간별 값 반환), _save_calibration(기존 calibration.json에 넘긴 키만 병합)을 추가하고, eval.ipynb에 #14 섹션(선형 로짓 기준 T_clip, 보정 전후 NLL·ECE, 중복 포함/제외, 화풍 동일 T)을 추가한다. T_cv는 C의 PR #81 머지 후 별도로 한다. contracts/interfaces.md는 바꾸지 않는다."
