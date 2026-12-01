@@ -150,7 +150,8 @@ def test_load_profiles_format():
 
 def test_assess_confidence_format():
     p_clip = {"a": 0.7, "b": 0.2, "c": 0.1}
-    conf = explain.assess_confidence([("a", 0.6), ("b", 0.3), ("c", 0.1)], p_clip, p_clip, 0.9)
+    # 1·2위 차이 0.7: #24 경계값(높음 0.50 이상)에서도 확실한 높음 사례
+    conf = explain.assess_confidence([("a", 0.8), ("b", 0.1), ("c", 0.1)], p_clip, p_clip, 0.9)
     assert set(conf) == {"level", "margin", "entropy", "jsd", "max_sim"}
     assert conf["level"] == "높음"
     assert conf["jsd"] == pytest.approx(0.0, abs=1e-9)

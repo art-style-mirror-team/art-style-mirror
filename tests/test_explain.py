@@ -382,3 +382,53 @@ def test_existing_parts_kept_and_deterministic():
     assert f"**{MONET} 느낌이 나는 부분**: 선 밀도" in text
     assert "1·2위 차이 0.21 · 엔트로피 0.62 · 관점 차이(JSD) 0.18 · 데이터셋 유사도 0.83" in text
     assert explain.DISCLAIMER in text
+
+
+# --- 신뢰 등급 경계값 (#24) ---------------------------------------------------------
+
+AGREE = {"A": 0.8, "B": 0.15, "C": 0.05}
+DISAGREE = {"A": 0.05, "B": 0.15, "C": 0.8}
+
+
+def _level(margin: float, max_sim: float = 0.9, p_cv: dict | None = None) -> str:
+    p1 = (1 + margin) / 2
+    fused = [("A", p1), ("B", p1 - margin), ("C", 0.0)]
+    return explain.assess_confidence(fused, AGREE, AGREE if p_cv is None else p_cv, max_sim)[
+        "level"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("margin", "expected"),
+    [
+        (explain.HIGH_MARGIN + 0.1, "높음"),
+        (explain.HIGH_MARGIN, "높음"),
+        (explain.HIGH_MARGIN - 0.01, "보통"),
+        (explain.LOW_MARGIN, "보통"),
+        (explain.LOW_MARGIN - 0.01, "낮음"),
+        (0.0, "낮음"),
+    ],
+)
+def test_level_follows_margin_thresholds(margin, expected):
+    assert _level(margin) == expected
+
+
+def test_level_ignores_jsd_between_views():
+    """두 관점이 크게 엇갈려도(JSD 큼) 1·2위 차이가 크면 높음이다(검증셋에서 JSD는 정보가 없었다)."""
+    conf = explain.assess_confidence([("A", 0.85), ("B", 0.1), ("C", 0.05)], AGREE, DISAGREE, 0.9)
+    assert conf["jsd"] > 0.5
+    assert conf["level"] == "높음"
+
+
+@pytest.mark.parametrize(
+    ("max_sim", "expected"),
+    [(0.9, "높음"), (explain.HIGH_SIM_MIN - 0.01, "보통"), (explain.LOW_SIM_MAX - 0.01, "낮음")],
+)
+def test_level_uses_dataset_similarity(max_sim, expected):
+    """데이터셋 밖 입력(유사도 낮음)은 1·2위 차이가 커도 높음이 되지 않는다."""
+    assert _level(0.8, max_sim=max_sim) == expected
+
+
+def test_thresholds_are_ordered():
+    assert 0 < explain.LOW_MARGIN < explain.HIGH_MARGIN < 1
+    assert 0 < explain.LOW_SIM_MAX < explain.HIGH_SIM_MIN < 1
