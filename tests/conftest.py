@@ -60,3 +60,9 @@ def _fake_models(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
         module = importlib.import_module(module_path)
         for name, fake in funcs.items():
             monkeypatch.setattr(module, name, fake)
+
+
+@pytest.fixture(autouse=True)
+def _disagree_to_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """엇갈림 사례 자동 저장(#25)이 테스트 중에 저장소의 samples/disagree/에 쓰지 않게 한다."""
+    monkeypatch.setattr("modules.explain.DISAGREE_DIR", tmp_path / "disagree")
